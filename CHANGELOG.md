@@ -36,15 +36,18 @@ All notable, user-visible changes to konserve are documented here.
   queue of waiters, no waiter limit, a wait that does not complete (an
   interrupted thread; on Jolt a go block or fiber interrupted or killed while
   parked) gives up its place or passes on a lock handed to it meanwhile, and
-  the lock is taken before the bracket that releases it. `get-lock` returns
+  the lock is taken before the bracket that releases it. Waiters are served in
+  arrival order, synchronous and asynchronous alike, so code taking several
+  keys must take them in one consistent order. `get-lock` returns
   such a lock instead of a channel. On Jolt, an interrupt that lands between
   the lock's own steps is not covered.
 - **A synchronous ClojureScript operation on a key held by an asynchronous one
   throws** (`:konserve/sync-lock-contention`). It used to run inside the
   holder's critical section and then release the holder's lock. ClojureScript
   cannot wait synchronously; the asynchronous API waits. A synchronous
-  write-through write to a tiered store whose cache lock an async operation
-  holds still succeeds and evicts the key from the frontend.
+  single-key write-through write (`assoc`, `update` and their `-in` forms) to
+  a tiered store whose cache lock an async operation holds still succeeds and
+  evicts the key from the frontend. Batch writes are unchanged.
 - **go-checking and per-key locks:** under `clojure.core.async.go-checking`, a
   synchronous call inside a go block that would wait for a per-key lock throws,
   as `<!!` does; one that finds the lock free proceeds. The tiered cache's

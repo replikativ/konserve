@@ -32,7 +32,12 @@
    The queue has no size limit, and acquisition happens before the caller's
    `try`, so a failed acquisition never releases anything.
 
-   The lock is handed to waiters in arrival order. It is not reentrant."
+   The lock is handed to waiters in arrival order, synchronous and
+   asynchronous alike; nobody barges ahead of a queued waiter. It is not
+   reentrant. As with any mutex, callers that take several locks must take them
+   in one consistent order: the channel lock let a parked async take win over a
+   polling synchronous waiter, so some opposite-order schedules that happened to
+   finish before can deadlock now, and others that deadlocked can finish."
   (:require [clojure.core.async :as async]
             #?@(:jolt [] :clj [[clojure.core.async.impl.dispatch]])))
 

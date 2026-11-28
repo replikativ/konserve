@@ -42,10 +42,12 @@
         (is (= 2 (k/get backend :k nil {:sync? true})))
         (is (not (k/exists? frontend :k {:sync? true})) "the key is evicted")
         (testing "an update is not replayed against the frontend's value"
-          (k/assoc backend :n 10 {:sync? true})
-          (k/update store :n (fnil inc 0) {:sync? true})
-          (is (= 11 (k/get backend :n nil {:sync? true})))
-          (is (not (k/exists? frontend :n {:sync? true}))))
+          (let [runs (atom 0)]
+            (k/assoc backend :n 10 {:sync? true})
+            (k/update store :n (fn [v] (swap! runs inc) ((fnil inc 0) v)) {:sync? true})
+            (is (= 11 (k/get backend :n nil {:sync? true})))
+            (is (= 1 @runs) "the update function ran once, against the backend")
+            (is (not (k/exists? frontend :n {:sync? true})))))
         (finally (mutex/release! lock)))
       (is (= 2 (k/get store :k nil {:sync? true})))
       (is (= 11 (k/get store :n nil {:sync? true}))))))

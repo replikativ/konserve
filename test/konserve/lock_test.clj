@@ -241,3 +241,22 @@
                 "and the one queued behind it still gets the key"))
           (finally (release-lock store :k))))
       (is (zero? (count @(:locks store)))))))
+
+(deftest a-throw-before-acquiring-releases-nothing
+  (testing "the channel lock took its token inside the `try` whose `finally`
+            put it back, so an operation that failed before acquiring released
+            the lock another operation held"
+    (let [store (<!! (new-mem-store))
+          lock (get-lock store :k)
+          calls (atom 0)
+          real konserve.metrics/start]
+      (try
+        (mutex/try-acquire! lock)                 ; another operation holds :k
+        (with-redefs [konserve.metrics/start
+                      (fn [] (if (= 1 (swap! calls inc)) (throw (ex-info "start failed" {})) (real)))]
+          (is (thrown? Exception (locked store :k :never))))
+        (is (mutex/held? lock) "the holder still holds the key")
+        (is (false? (mutex/try-acquire! lock)) "and nobody else got in")
+        (finally
+          (mutex/release! lock)
+          (release-lock store :k))))))
