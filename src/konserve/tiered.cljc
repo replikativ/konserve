@@ -388,9 +388,14 @@
    stalled the whole pool. `populate-fn` itself still runs in the reader's
    mode, as `-get-in` built it.
 
-   Work in the fill that blocks by itself, a frontend that is a tiered store or
-   a write hook that writes synchronously to this store, can still hold a
-   dispatch thread while it waits."
+   Work in the fill that blocks by itself can still hold a dispatch thread: a
+   frontend that is a tiered store takes its own cache lock synchronously, and a
+   write hook that writes synchronously to this store waits for this lock,
+   which by then may have passed to the next queued fill.
+
+   The generation check covers the writes that advance the generation. A
+   delete, a batch or binary write, or a write under another policy does not,
+   so a fill queued before one can write the older value back."
   [frontend-store cache-lock cache-generation observed-generation
    populate-fn hook-event opts]
   (go
