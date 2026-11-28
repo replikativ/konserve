@@ -376,24 +376,82 @@
                                              observed-generation populate-fn opts))
                  (invoke-write-hooks! frontend-store hook-event)))))
 
+(defn- detached-fill!
+  "Run a fire-and-forget read-through fill. Returns its go channel, which
+   callers discard.
+
+   The fill parks on the cache lock. It used to run `complete-read-through` in
+   the reader's mode, so on the JVM a synchronous read's fill took the lock with
+   a blocking wait inside this go block: while an asynchronous operation held
+   the lock, every cold read pinned a core.async dispatch thread, and the
+   holder needed one of them to resume and release it. A burst of cold reads
+   stalled the whole pool. `populate-fn` itself still runs in the reader's
+   mode, as `-get-in` and `-multi-get` built it.
+
+   Work in the fill that blocks by itself can still hold a dispatch thread. A
+   single-key fill into a write-through tiered frontend takes that frontend's
+   cache lock synchronously (under go-checking that take throws, after the
+   inner backend write, so the inner frontend stays cold; a batch fill bypasses
+   the inner lock). A write hook that writes synchronously to this store waits
+   for this lock, which by then may have passed to the next queued fill.
+
+   The generation check covers writes that advance the generation before the
+   fill checks it. A delete, a batch or binary write, or a write under another
+   policy does not advance it, so a fill queued before one can write the older
+   value back."
+  [frontend-store cache-lock cache-generation observed-generation
+   populate-fn hook-event opts]
+  (go
+    (try
+      ;; lock taken before the `try` that releases it, and given up if the
+      ;; wait does not complete; see `populate-frontend`
+      (let [wait (mutex/acquire cache-lock)
+            done (volatile! false)]
+        (try
+          (async/<! (mutex/wait-chan wait))
+          (vreset! done true)
+          (finally
+            (when-not @done (mutex/abandon! cache-lock wait)))))
+      (when (try
+              (when (= observed-generation @cache-generation)
+                (if (:sync? opts)
+                  (populate-fn)
+                  (<?- (populate-fn)))
+                true)
+              (finally
+                (mutex/release! cache-lock)))
+        ;; after the release, as in `complete-read-through`: a hook may write
+        ;; to this store
+        (invoke-write-hooks! frontend-store hook-event))
+      (catch #?(:clj Exception :cljs js/Error) e
+        (log/debug :konserve/tiered-frontend-populate-failed
+                   {:event hook-event :error e})))))
+
 (defn- start-read-through!
   "Await a cache fill when requested; otherwise preserve fire-and-forget reads."
   [frontend-store cache-lock cache-generation observed-generation
    populate-fn hook-event opts]
-  (let [fill #(complete-read-through frontend-store cache-lock cache-generation
-                                     observed-generation populate-fn hook-event opts)]
-    (if (:await-read-through? opts)
-      (fill)
-      (do
+  (if (:await-read-through? opts)
+    (complete-read-through frontend-store cache-lock cache-generation
+                           observed-generation populate-fn hook-event opts)
+    (do
+      (if #?(:cljs (:sync? opts) :default false)
+        ;; ClojureScript, synchronous read: the fill takes the lock only if it
+        ;; is free and is dropped otherwise (the next miss reads through
+        ;; again). A queued fill would hold the lock ahead of later synchronous
+        ;; operations, which cannot wait for it and would throw.
         (go
           (try
-            (<?- (fill))
+            (complete-read-through frontend-store cache-lock cache-generation
+                                   observed-generation populate-fn hook-event opts)
             (catch #?(:clj Exception :cljs js/Error) e
               (log/debug :konserve/tiered-frontend-populate-failed
                          {:event hook-event :error e}))))
-        ;; The caller uniformly awaits this function. Deliver an immediate
-        ;; completion in ordinary mode while the detached fill continues.
-        (async+sync (:sync? opts) *default-sync-translation* (go-try- true))))))
+        (detached-fill! frontend-store cache-lock cache-generation observed-generation
+                        populate-fn hook-event opts))
+      ;; The caller uniformly awaits this function. Deliver an immediate
+      ;; completion in ordinary mode while the detached fill continues.
+      (async+sync (:sync? opts) *default-sync-translation* (go-try- true)))))
 
 (defn ^:private update-frontend-after-backend
   "Order a frontend mutation after all older read-through cache fills. `key` is
