@@ -55,11 +55,14 @@
         ;; held as an asynchronous operation holds it
         (is (mutex/try-acquire! lock))
         (try
-          (doseq [kk ks]
-            (is (= kk (if sync?
-                        (k/get store kk nil {:sync? true})
-                        (a/<!! (k/get store kk nil {:sync? false}))))
-                "the read itself answers from the backend"))
+          ;; on another thread, bounded: a read that waited for its fill
+          ;; would wait for this lock and never get here
+          (is (= ks (deref (future (mapv #(if sync?
+                                            (k/get store % nil {:sync? true})
+                                            (a/<!! (k/get store % nil {:sync? false})))
+                                         ks))
+                           5000 :read-blocked))
+              "the reads answer from the backend without waiting for their fills")
           (is (dispatch-alive? 2000) "go blocks still run while the fills wait")
           (is (zero? (cached)) "no fill lands while the lock is held")
           (finally
@@ -86,19 +89,26 @@
       (is (= 2 (k/get backend :audit nil {:sync? true})))
       (is (not (mutex/held? (:cache-lock store)))))))
 
-(deftest a-queued-fill-does-not-outlast-a-newer-write
-  (testing "a fill queued on the lock, of a value read before a write-through
-            write committed, does not leave that older value in the frontend"
-    (let [{:keys [frontend backend store]} (tiered-store)
-          lock (:cache-lock store)]
-      (k/assoc backend :k :old {:sync? true})
-      (is (mutex/try-acquire! lock))
-      (is (= :old (k/get store :k nil {:sync? true})) "the fill queues")
-      ;; the write commits to the backend, then waits for the lock behind the fill
-      (let [w (future (k/assoc store :k :new {:sync? true}))]
-        (Thread/sleep 100)
-        (mutex/release! lock)
-        @w)
-      (is (= 1 (await-count #(if (k/exists? frontend :k {:sync? true}) 1 0) 1 2000)))
-      (is (= :new (k/get frontend :k nil {:sync? true})))
-      (is (= :new (k/get store :k nil {:sync? true}))))))
+(deftest a-queued-fill-skips-after-the-generation-advances
+  (doseq [sync? [false true]]
+    (testing (str ":sync? " sync? ": a fill queued on the cache lock checks the
+              generation once it holds the lock; a write that committed after
+              the fill's backend read advances the generation, and the fill
+              then does not write its older value")
+      (let [{:keys [frontend backend store]} (tiered-store)
+            lock (:cache-lock store)]
+        (k/assoc backend :k :old {:sync? true})
+        (is (mutex/try-acquire! lock))
+        (try
+          (is (= :old (deref (future (if sync?
+                                       (k/get store :k nil {:sync? true})
+                                       (a/<!! (k/get store :k nil {:sync? false}))))
+                             5000 :read-blocked)))
+          (is (= 1 (await-count #(count (:waiters @lock)) 1 2000)) "the fill is queued")
+          ;; what a fenced write does under the lock
+          (swap! (:cache-generation store) inc)
+          (finally
+            (mutex/release! lock)))
+        (is (= 1 (await-count #(if (mutex/held? lock) 0 1) 1 2000))
+            "the fill took the lock and gave it back")
+        (is (not (k/exists? frontend :k {:sync? true})) "and wrote nothing")))))
