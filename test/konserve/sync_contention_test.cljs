@@ -2,8 +2,10 @@
   "ClojureScript cannot wait synchronously for a lock held by an asynchronous
    operation: the holder can only finish on the event loop a waiting caller
    would occupy."
-  (:require [cljs.test :refer [deftest is testing]]
+  (:require [cljs.core.async :as async :refer [go <!]]
+            [cljs.test :refer [async deftest is testing]]
             [konserve.core :as k]
+            [konserve.protocols :as p]
             [konserve.impl.mutex :as mutex]
             [konserve.memory :refer [new-mem-store]]
             [konserve.tiered :as tiered]))
@@ -51,3 +53,52 @@
         (finally (mutex/release! lock)))
       (is (= 2 (k/get store :k nil {:sync? true})))
       (is (= 11 (k/get store :n nil {:sync? true}))))))
+
+(deftype ^:private GatedStore [inner gate]
+  ;; a frontend whose asynchronous writes wait until `gate` delivers
+  p/PEDNKeyValueStore
+  (-exists? [_ key opts] (p/-exists? inner key opts))
+  (-get-meta [_ key opts] (p/-get-meta inner key opts))
+  (-get-in [_ key-vec not-found opts] (p/-get-in inner key-vec not-found opts))
+  (-update-in [_ key-vec meta-up-fn up-fn opts] (p/-update-in inner key-vec meta-up-fn up-fn opts))
+  (-assoc-in [_ key-vec meta-up-fn val opts]
+    (if (:sync? opts)
+      (p/-assoc-in inner key-vec meta-up-fn val opts)
+      (go (<! gate)
+          (<! (p/-assoc-in inner key-vec meta-up-fn val opts)))))
+  (-dissoc [_ key opts] (p/-dissoc inner key opts)))
+
+(defn- wait-until [pred then]
+  (if (pred) (then) (js/setTimeout #(wait-until pred then) 5)))
+
+(deftest a-fill-past-its-check-does-not-outlive-a-contended-write
+  (testing "a synchronous write-through write that finds the cache lock held
+            cannot wait: it advances the generation and evicts the key at once.
+            A fill already past its generation check, still writing, then
+            lands its older value after that eviction, so the fill checks the
+            generation again after writing and evicts what it wrote"
+    (async done
+      (let [inner (new-mem-store (atom {}) {:sync? true})
+            gate (async/promise-chan)
+            frontend (GatedStore. inner gate)
+            backend (new-mem-store (atom {}) {:sync? true})
+            store (tiered/connect-tiered-store frontend backend :opts {:sync? true})
+            lock (:cache-lock store)]
+        (k/assoc backend :k :old {:sync? true})
+        (go
+          (is (= :old (<! (k/get store :k nil {:sync? false}))) "the read answers")
+          ;; the fill holds the lock, past its check, its write held at the gate
+          (wait-until
+           #(mutex/held? lock)
+           (fn []
+             (try
+               (k/assoc store :k :new {:sync? true})
+               (is (= :new (k/get backend :k nil {:sync? true})))
+               (finally (async/put! gate true)))
+             (wait-until
+              #(not (mutex/held? lock))
+              (fn []
+                (is (not (k/exists? inner :k {:sync? true}))
+                    "the fill's older value does not stay in the frontend")
+                (is (= :new (k/get store :k nil {:sync? true})))
+                (done))))))))))
