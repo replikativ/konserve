@@ -28,12 +28,15 @@
           c
           (do (Thread/sleep 20) (recur)))))))
 
-(defn- tiered-store [sync?]
+(defn- tiered-store
+  "A tiered store over two memory stores, connected synchronously; each read
+   picks its own mode."
+  []
   (let [frontend (new-mem-store (atom {}) {:sync? true})
         backend (new-mem-store (atom {}) {:sync? true})]
     {:frontend frontend
      :backend backend
-     :store (tiered/connect-tiered-store frontend backend :opts {:sync? sync?})}))
+     :store (tiered/connect-tiered-store frontend backend :opts {:sync? true})}))
 
 (deftest cold-reads-under-a-held-cache-lock-do-not-stall-dispatch
   (doseq [sync? [false true]]
@@ -44,7 +47,7 @@
               stalled the pool, and with it the holder that would release the
               lock. Releasing the lock hands it over without the pool, so a
               stall recovers at the end of the test.")
-      (let [{:keys [frontend backend store]} (tiered-store sync?)
+      (let [{:keys [frontend backend store]} (tiered-store)
             lock (:cache-lock store)
             ks (mapv #(keyword (str "cold-" %)) (range (* 3 pool-size)))
             cached #(count (filter (fn [kk] (k/exists? frontend kk {:sync? true})) ks))]
@@ -70,7 +73,7 @@
   (testing "a detached fill runs the frontend's write hooks after releasing the
             cache lock; a hook that writes to the tiered store must not wait
             for a lock its own fill holds"
-    (let [{:keys [frontend backend store]} (tiered-store true)
+    (let [{:keys [frontend backend store]} (tiered-store)
           done (promise)]
       (k/assoc backend :cold 1 {:sync? true})
       (k/add-write-hook! frontend ::audit
@@ -86,7 +89,7 @@
 (deftest a-queued-fill-does-not-outlast-a-newer-write
   (testing "a fill queued on the lock, of a value read before a write-through
             write committed, does not leave that older value in the frontend"
-    (let [{:keys [frontend backend store]} (tiered-store true)
+    (let [{:keys [frontend backend store]} (tiered-store)
           lock (:cache-lock store)]
       (k/assoc backend :k :old {:sync? true})
       (is (mutex/try-acquire! lock))
