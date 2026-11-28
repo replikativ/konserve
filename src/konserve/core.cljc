@@ -1,6 +1,7 @@
 (ns konserve.core
   (:refer-clojure :exclude [get get-in update update-in assoc assoc-in exists? dissoc keys])
-  (:require [clojure.core.async :refer [chan put! poll!]]
+  (:require [clojure.core.async]
+            [konserve.impl.mutex :as mutex]
             [hasch.core :as hasch]
             [konserve.encryptor :as encryptor]
             [konserve.protocols :as protocols :refer [PConditionalWrite -conditional-write-domain -revision
@@ -86,27 +87,18 @@
 ;; strategies are added without touching callers (OCP).
 
 (defprotocol PLockRegistry
-  "Per-key in-process lock lifecycle. A lock is a core.async channel used as a
-   binary semaphore (holds one :unlocked token while free)."
+  "Per-key in-process lock lifecycle. A lock is a `konserve.impl.mutex`."
   (-acquire-lock [this key]
-    "Register intent on `key` and return its unlocked semaphore channel.")
+    "Register intent on `key` and return its lock.")
   (-release-lock [this key]
     "Release `key`; reclaim the registry entry once no holder remains. Returns nil."))
 
 ;; Pure registry calculations — no I/O, trivially unit-testable ----------------
 
-(defn- unlocked-chan
-  "A fresh channel preloaded with one :unlocked semaphore token."
-  []
-  ;; The last holder can return its token even when no taker remains.
-  (let [c (chan 1)]
-    (put! c :unlocked)
-    c))
-
 (defn- fresh-lock
   "A new refcounted registry entry: an unlocked lock held by one acquirer."
   []
-  {:ch (unlocked-chan) :n 1})
+  {:ch (mutex/mutex) :n 1})
 
 (defn- acquire-entry
   "Bump the refcount of `key`'s lock in registry map `m`, inserting `entry` when
@@ -142,9 +134,9 @@
 
 (defrecord LockFreeRegistry []
   ;; MVCC backends (LMDB, …) serialize internally, so locks need not be tracked:
-  ;; hand out a throwaway unlocked channel and register nothing.
+  ;; hand out a throwaway free lock and register nothing.
   PLockRegistry
-  (-acquire-lock [_ _key] (unlocked-chan))
+  (-acquire-lock [_ _key] (mutex/mutex))
   (-release-lock [_ _key] nil))
 
 (def ^:private lock-free-registry
@@ -161,11 +153,11 @@
 ;; Public API — single level of abstraction, delegate to the strategy ----------
 
 (defn get-lock
-  "Acquire `store`/`key`'s in-process lock channel, registering intent. MUST be
-   paired with `release-lock` so the entry is reclaimed when the last holder
-   releases — otherwise the registry grows one channel per distinct key for the
-   store's lifetime (unbounded heap retention). Lock-free stores get a throwaway
-   channel."
+  "`store`/`key`'s in-process lock (a `konserve.impl.mutex`), registering
+   intent; it is not taken yet. MUST be paired with `release-lock` so the entry
+   is reclaimed when the last holder releases — otherwise the registry grows one
+   lock per distinct key for the store's lifetime (unbounded heap retention).
+   Lock-free stores get a throwaway lock."
   [store key]
   (-acquire-lock (store-lock-registry store) key))
 
@@ -176,26 +168,41 @@
   [store key]
   (-release-lock (store-lock-registry store) key))
 
-(defn wait [lock]
-  #?(:clj (while (not (poll! lock))
-            (Thread/sleep (long (rand-int 20))))
-     :cljs (when-not (some-> lock poll!)
-             (log/debug :konserve/lock-not-active "WARNING: konserve lock is not active. Only use the synchronous variant with the memory store in JavaScript."))))
+(defn wait
+  "Take `lock` for a synchronous operation; returns true once it is held.
+
+   Where a thread can block (JVM, Jolt) this waits. ClojureScript cannot wait
+   synchronously: the lock's holder is an asynchronous operation that can only
+   finish on the event loop the waiting caller would occupy. A key that is
+   taken is therefore a contention error there, as for the tiered cache, rather
+   than an operation run inside another's critical section."
+  [lock]
+  #?(:cljs (or (mutex/try-acquire! lock)
+               (throw (ex-info (str "A synchronous konserve operation found its key locked by an "
+                                    "asynchronous one. ClojureScript cannot wait synchronously; use "
+                                    "the asynchronous API for this key.")
+                               {:type :konserve/sync-lock-contention})))
+     :default (mutex/acquire-sync! lock)))
 
 #_{:clj-kondo/ignore [:clojure-lsp/unused-public-var]}
 (defmacro locked [store key & code]
+  ;; The lock is taken outside the bracket that releases it: a wait that fails
+  ;; (an interrupted thread) must not release a lock it does not hold. Every
+  ;; step after the lock is taken, metrics and logging included, is inside it.
   `(let [s# ~store
          k# ~key
          l# (get-lock s# k#)]
      (try
-       (let [t0# (konserve.metrics/start)]
-         (wait l#)
-         (konserve.metrics/finish! s# :lock :lock t0#))
-       (log/trace :konserve/acquired-spin-lock {:key k#})
-       ~@code
+       (let [t0# (konserve.metrics/start)
+             _# (wait l#)]
+         (try
+           (konserve.metrics/finish! s# :lock :lock t0#)
+           (log/trace :konserve/acquired-spin-lock {:key k#})
+           ~@code
+           (finally
+             (konserve.impl.mutex/release! l#)
+             (log/trace :konserve/released-spin-lock {:key k#}))))
        (finally
-         (log/trace :konserve/releasing-spin-lock {:key k#})
-         (put! l# :unlocked)
          (release-lock s# k#)))))
 
 (defmacro go-locked [store key & code]
@@ -206,14 +213,27 @@
       (try
         ;; Closure-free on purpose: this macro is inlined wherever a store is
         ;; locked, and a go block per lock would blow up a method's size.
-        (let [t0# (konserve.metrics/start)]
-          (<?- l#)
-          (konserve.metrics/finish! s# :lock :lock t0#))
-        (log/trace :konserve/acquired-go-lock {:key k#})
-        ~@code
+        (let [t0# (konserve.metrics/start)
+              wait# (konserve.impl.mutex/acquire l#)]
+          ;; A wait that does not complete (a go block or fiber interrupted or
+          ;; killed while parked, as Jolt can) gives up its place in a
+          ;; `finally`, which a killed Jolt fiber still runs, or the release
+          ;; that reaches it would hand the lock to nobody.
+          (let [done# (volatile! false)]
+            (try
+              (clojure.core.async/<! (konserve.impl.mutex/wait-chan wait#))
+              (vreset! done# true)
+              (finally
+                (when-not @done# (konserve.impl.mutex/abandon! l# wait#)))))
+          ;; from here on the lock is held: everything is inside the bracket
+          (try
+            (konserve.metrics/finish! s# :lock :lock t0#)
+            (log/trace :konserve/acquired-go-lock {:key k#})
+            ~@code
+            (finally
+              (konserve.impl.mutex/release! l#)
+              (log/trace :konserve/released-go-lock {:key k#}))))
         (finally
-          (log/trace :konserve/releasing-go-lock {:key k#})
-          (put! l# :unlocked)
           (release-lock s# k#))))))
 
 ;; Optional locking macros - skip locking for lock-free stores (MVCC backends)

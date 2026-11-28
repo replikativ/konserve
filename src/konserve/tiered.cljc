@@ -2,6 +2,7 @@
   "Tiered store implementation with frontend and backend storage layers."
   (:refer-clojure :exclude [get get-in update update-in assoc assoc-in exists? dissoc keys])
   (:require [clojure.core.async :refer [go] :as async]
+            [konserve.impl.mutex :as mutex]
             #?(:clj [konserve.nio-helpers :as nio])
             [clojure.set :as set]
             [konserve.memory :as memory]
@@ -279,18 +280,22 @@
   (or (contains? opts :expected-revision)
       (:with-revision? opts)))
 
-(defn ^:private make-cache-lock []
-  (let [lock (async/chan 1)]
-    (async/put! lock :unlocked)
-    lock))
+(defn ^:private make-cache-lock [] (mutex/mutex))
 
-(defn ^:private take-cache-lock-sync! [cache-lock]
-  #?(:clj
-     (async/<!! cache-lock)
-     :cljs
-     (or (async/poll! cache-lock)
-         (throw (ex-info "A synchronous tiered cache operation contended with an asynchronous one."
-                         {:type :konserve/tiered-sync-cache-contention})))))
+(defn ^:private take-cache-lock-sync!
+  "Take the cache lock for a synchronous operation. ClojureScript cannot block,
+   so there a lock that is taken is a contention error; nothing was acquired,
+   so nothing is released."
+  [cache-lock]
+  #?(:cljs
+     (when-not (mutex/try-acquire! cache-lock)
+       (throw (ex-info "A synchronous tiered cache operation contended with an asynchronous one."
+                       {:type :konserve/tiered-sync-cache-contention})))
+     :default
+     (do
+       ;; The check `<!!` made here, whether or not the lock was free.
+       (mutex/check-would-block!)
+       (mutex/acquire-sync! cache-lock))))
 
 (defn ^:private populate-frontend
   "Run a read-through cache fill unless a backend write completed since its read.
@@ -299,26 +304,37 @@
    post-write invalidation. Without both, a fire-and-forget fill can land after
    a newer backend write invalidated the frontend and resurrect the stale value."
   [cache-lock cache-generation observed-generation populate-fn opts]
+  ;; The lock is taken before the `try`: a failed acquisition holds nothing
+  ;; and must release nothing.
   (if (:sync? opts)
-    (try
+    (do
       (take-cache-lock-sync! cache-lock)
-      (if (= observed-generation @cache-generation)
-        (do
-          (populate-fn)
-          true)
-        false)
-      (finally
-        (async/put! cache-lock :unlocked)))
+      (try
+        (if (= observed-generation @cache-generation)
+          (do
+            (populate-fn)
+            true)
+          false)
+        (finally
+          (mutex/release! cache-lock))))
     (go-try-
+     (let [wait (mutex/acquire cache-lock)
+           done (volatile! false)]
+       ;; a wait that does not complete (a go block or fiber interrupted or
+       ;; killed while parked, as Jolt can) gives up its place; see `go-locked`
+       (try
+         (async/<! (mutex/wait-chan wait))
+         (vreset! done true)
+         (finally
+           (when-not @done (mutex/abandon! cache-lock wait)))))
      (try
-       (<?- cache-lock)
        (if (= observed-generation @cache-generation)
          (do
            (<?- (populate-fn))
            true)
          false)
        (finally
-         (async/put! cache-lock :unlocked))))))
+         (mutex/release! cache-lock))))))
 
 (defn ^:private invalidate-frontend!
   "Fire-and-forget frontend invalidation for one key. Returns the `go` channel, which every
@@ -380,24 +396,56 @@
         (async+sync (:sync? opts) *default-sync-translation* (go-try- true))))))
 
 (defn ^:private update-frontend-after-backend
-  "Order a frontend mutation after all older read-through cache fills."
-  [cache-lock cache-generation update-fn opts]
+  "Order a frontend mutation after all older read-through cache fills. `key` is
+   the blob the mutation touches."
+  [frontend-store key cache-lock cache-generation update-fn opts]
+  ;; lock taken before the `try`, as in `populate-frontend`
   (if (:sync? opts)
-    (try
-      (take-cache-lock-sync! cache-lock)
-      ;; Invalidate every fill that observed the backend before this write
-      ;; committed, including fills still waiting for the lock.
-      (swap! cache-generation inc)
-      (update-fn)
-      (finally
-        (async/put! cache-lock :unlocked)))
+    #?(:cljs
+       ;; ClojureScript cannot wait for the lock synchronously, and the backend
+       ;; write has already committed, so refusing would leave the frontend
+       ;; serving the old value. The holder is an asynchronous operation parked
+       ;; on the event loop, which cannot run while this does. Advance the
+       ;; generation (a fill that has not checked it yet skips its write) and
+       ;; evict the key, so the next read goes to the backend. The mutation is
+       ;; not replayed against the frontend: an update function would run
+       ;; against the frontend's value, not the backend's. A fill that already
+       ;; passed its check can still write its older value when it resumes, as
+       ;; before this lock.
+       (if (mutex/try-acquire! cache-lock)
+         (try
+           (swap! cache-generation inc)
+           (update-fn)
+           (finally
+             (mutex/release! cache-lock)))
+         (do
+           (swap! cache-generation inc)
+           (-dissoc frontend-store key (frontend-opts opts))))
+       :default
+       (do
+         (take-cache-lock-sync! cache-lock)
+         (try
+           ;; Invalidate every fill that observed the backend before this write
+           ;; committed, including fills still waiting for the lock.
+           (swap! cache-generation inc)
+           (update-fn)
+           (finally
+             (mutex/release! cache-lock)))))
     (go-try-
+     (let [wait (mutex/acquire cache-lock)
+           done (volatile! false)]
+       ;; a wait that does not complete (a go block or fiber interrupted or
+       ;; killed while parked, as Jolt can) gives up its place; see `go-locked`
+       (try
+         (async/<! (mutex/wait-chan wait))
+         (vreset! done true)
+         (finally
+           (when-not @done (mutex/abandon! cache-lock wait)))))
      (try
-       (<?- cache-lock)
        (swap! cache-generation inc)
        (<?- (update-fn))
        (finally
-         (async/put! cache-lock :unlocked))))))
+         (mutex/release! cache-lock))))))
 
 (defn ^:private invalidate-frontend
   "Synchronously evict `key` from the frontend after the backend committed.
@@ -412,7 +460,7 @@
               (go-try-
                (try
                  (<?- (update-frontend-after-backend
-                       cache-lock cache-generation
+                       frontend-store key cache-lock cache-generation
                        #(-dissoc frontend-store key (frontend-opts opts))
                        opts))
                  (catch #?(:clj Exception :cljs js/Error) e
@@ -537,7 +585,7 @@
                        (<?- (invalidate-frontend frontend-store cache-lock cache-generation (first key-vec) opts))
                        (try
                          (<?- (update-frontend-after-backend
-                               cache-lock cache-generation
+                               frontend-store (first key-vec) cache-lock cache-generation
                                #(-update-in frontend-store key-vec meta-up-fn up-fn (frontend-opts opts))
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
@@ -580,7 +628,7 @@
                        (<?- (invalidate-frontend frontend-store cache-lock cache-generation (first key-vec) opts))
                        (try
                          (<?- (update-frontend-after-backend
-                               cache-lock cache-generation
+                               frontend-store (first key-vec) cache-lock cache-generation
                                #(-assoc-in frontend-store key-vec meta-up-fn val (frontend-opts opts))
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
