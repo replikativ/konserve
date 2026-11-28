@@ -78,27 +78,27 @@
             lands its older value after that eviction, so the fill checks the
             generation again after writing and evicts what it wrote"
     (async done
-      (let [inner (new-mem-store (atom {}) {:sync? true})
-            gate (async/promise-chan)
-            frontend (GatedStore. inner gate)
-            backend (new-mem-store (atom {}) {:sync? true})
-            store (tiered/connect-tiered-store frontend backend :opts {:sync? true})
-            lock (:cache-lock store)]
-        (k/assoc backend :k :old {:sync? true})
-        (go
-          (is (= :old (<! (k/get store :k nil {:sync? false}))) "the read answers")
+           (let [inner (new-mem-store (atom {}) {:sync? true})
+                 gate (async/promise-chan)
+                 frontend (GatedStore. inner gate)
+                 backend (new-mem-store (atom {}) {:sync? true})
+                 store (tiered/connect-tiered-store frontend backend :opts {:sync? true})
+                 lock (:cache-lock store)]
+             (k/assoc backend :k :old {:sync? true})
+             (go
+               (is (= :old (<! (k/get store :k nil {:sync? false}))) "the read answers")
           ;; the fill holds the lock, past its check, its write held at the gate
-          (wait-until
-           #(mutex/held? lock)
-           (fn []
-             (try
-               (k/assoc store :k :new {:sync? true})
-               (is (= :new (k/get backend :k nil {:sync? true})))
-               (finally (async/put! gate true)))
-             (wait-until
-              #(not (mutex/held? lock))
-              (fn []
-                (is (not (k/exists? inner :k {:sync? true}))
-                    "the fill's older value does not stay in the frontend")
-                (is (= :new (k/get store :k nil {:sync? true})))
-                (done))))))))))
+               (wait-until
+                #(mutex/held? lock)
+                (fn []
+                  (try
+                    (k/assoc store :k :new {:sync? true})
+                    (is (= :new (k/get backend :k nil {:sync? true})))
+                    (finally (async/put! gate true)))
+                  (wait-until
+                   #(not (mutex/held? lock))
+                   (fn []
+                     (is (not (k/exists? inner :k {:sync? true}))
+                         "the fill's older value does not stay in the frontend")
+                     (is (= :new (k/get store :k nil {:sync? true})))
+                     (done))))))))))
