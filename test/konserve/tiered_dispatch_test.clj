@@ -70,7 +70,9 @@
         (is (= (count ks) (await-count cached (count ks) 5000))
             "every fill lands once the lock is free")
         (is (dispatch-alive? 2000))
-        (is (not (mutex/held? lock)) "and the lock ends up free")))))
+        ;; the last fill's frontend write is visible just before it releases
+        (is (= 1 (await-count #(if (mutex/held? lock) 0 1) 1 2000))
+            "and the lock ends up free")))))
 
 (deftest a-frontend-hook-may-write-to-the-store
   (testing "a detached fill runs the frontend's write hooks after releasing the

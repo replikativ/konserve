@@ -63,7 +63,11 @@ All notable, user-visible changes to konserve are documented here.
   mode; the frontend write is still synchronous for a synchronous read. Under
   `clojure.core.async.go-checking` the blocking wait threw, so a synchronous
   read never warmed the cache; it now warms a frontend that is not itself a
-  tiered store. Work in a fill that blocks by itself (a single-key fill into a
+  tiered store, as it does without go-checking, and so with the same known
+  gaps: a delete, batch or binary write, or a write under another policy does
+  not advance the cache generation, so a fill queued before one can write the
+  older value back; and a cold nested-path read (`get-in [:k :a]`) caches only
+  that path, which later whole-key reads take for the full value. Work in a fill that blocks by itself (a single-key fill into a
   write-through tiered frontend, or a write hook that writes synchronously to
   the store while the lock is held) can still hold a dispatch thread.
   ClojureScript is unchanged: a synchronous read's fill is dropped when the
