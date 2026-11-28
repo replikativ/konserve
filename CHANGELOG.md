@@ -53,6 +53,17 @@ All notable, user-visible changes to konserve are documented here.
   as `<!!` does; one that finds the lock free proceeds. The tiered cache's
   synchronous lock take checks whether or not the lock is free, as before. The
   flag is read when konserve loads; core.async reads it when it loads.
+- **Cold synchronous reads on a tiered store no longer stall core.async.** A
+  cache miss starts a fill of the frontend that the read does not wait for.
+  For a synchronous read, that fill waited for the cache lock by blocking its
+  core.async dispatch thread. While an asynchronous operation held the lock,
+  more cold reads than dispatch threads stalled the pool, including the holder
+  that would release the lock. Fills now park on the lock in either read mode;
+  the frontend write is still synchronous for a synchronous read. Under
+  `clojure.core.async.go-checking` the blocking wait threw instead, so a
+  synchronous read never warmed the cache; it does now. A fill whose own work
+  blocks (a tiered frontend, or a write hook that writes synchronously to the
+  store) can still hold a dispatch thread.
 - **A throwing write hook never reaches the writer.** Hooks run after the write
   has committed, but the catch covered `Exception` only (JVM) and `js/Error`
   only (CLJS), so an `Error` such as core.async's `AssertionError` on an
