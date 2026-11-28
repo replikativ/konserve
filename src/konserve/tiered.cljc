@@ -377,25 +377,28 @@
                  (invoke-write-hooks! frontend-store hook-event)))))
 
 (defn- detached-fill!
-  "Run a fire-and-forget read-through fill, for a read in either mode. Returns
-   its go channel, which callers discard.
+  "Run a fire-and-forget read-through fill. Returns its go channel, which
+   callers discard.
 
    The fill parks on the cache lock. It used to run `complete-read-through` in
-   the reader's mode, so for a synchronous read it took the lock with a
-   blocking wait inside this go block: while an asynchronous operation held
+   the reader's mode, so on the JVM a synchronous read's fill took the lock with
+   a blocking wait inside this go block: while an asynchronous operation held
    the lock, every cold read pinned a core.async dispatch thread, and the
    holder needed one of them to resume and release it. A burst of cold reads
    stalled the whole pool. `populate-fn` itself still runs in the reader's
-   mode, as `-get-in` built it.
+   mode, as `-get-in` and `-multi-get` built it.
 
-   Work in the fill that blocks by itself can still hold a dispatch thread: a
-   frontend that is a tiered store takes its own cache lock synchronously, and a
-   write hook that writes synchronously to this store waits for this lock,
-   which by then may have passed to the next queued fill.
+   Work in the fill that blocks by itself can still hold a dispatch thread. A
+   single-key fill into a write-through tiered frontend takes that frontend's
+   cache lock synchronously (under go-checking that take throws, after the
+   inner backend write, so the inner frontend stays cold; a batch fill bypasses
+   the inner lock). A write hook that writes synchronously to this store waits
+   for this lock, which by then may have passed to the next queued fill.
 
-   The generation check covers the writes that advance the generation. A
-   delete, a batch or binary write, or a write under another policy does not,
-   so a fill queued before one can write the older value back."
+   The generation check covers writes that advance the generation before the
+   fill checks it. A delete, a batch or binary write, or a write under another
+   policy does not advance it, so a fill queued before one can write the older
+   value back."
   [frontend-store cache-lock cache-generation observed-generation
    populate-fn hook-event opts]
   (go
@@ -432,8 +435,20 @@
     (complete-read-through frontend-store cache-lock cache-generation
                            observed-generation populate-fn hook-event opts)
     (do
-      (detached-fill! frontend-store cache-lock cache-generation observed-generation
-                      populate-fn hook-event opts)
+      (if #?(:cljs (:sync? opts) :default false)
+        ;; ClojureScript, synchronous read: the fill takes the lock only if it
+        ;; is free and is dropped otherwise (the next miss reads through
+        ;; again). A queued fill would hold the lock ahead of later synchronous
+        ;; operations, which cannot wait for it and would throw.
+        (go
+          (try
+            (complete-read-through frontend-store cache-lock cache-generation
+                                   observed-generation populate-fn hook-event opts)
+            (catch #?(:clj Exception :cljs js/Error) e
+              (log/debug :konserve/tiered-frontend-populate-failed
+                         {:event hook-event :error e}))))
+        (detached-fill! frontend-store cache-lock cache-generation observed-generation
+                        populate-fn hook-event opts))
       ;; The caller uniformly awaits this function. Deliver an immediate
       ;; completion in ordinary mode while the detached fill continues.
       (async+sync (:sync? opts) *default-sync-translation* (go-try- true)))))

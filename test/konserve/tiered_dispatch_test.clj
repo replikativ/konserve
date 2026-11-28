@@ -82,8 +82,13 @@
       (k/add-write-hook! frontend ::audit
                          (fn [event]
                            (when (= :cold (:key event))
-                             (k/assoc store :audit 2 {:sync? true})
-                             (deliver done :written))))
+                             ;; written from another thread with a bounded
+                             ;; wait: if the hook ran under the lock, the write
+                             ;; would wait for it, and blocking the dispatch
+                             ;; thread here would strand the pool
+                             (deliver done (deref (future (k/assoc store :audit 2 {:sync? true})
+                                                          :written)
+                                                  2000 :blocked)))))
       (is (= 1 (k/get store :cold nil {:sync? true})))
       (is (= :written (deref done 2000 :blocked)))
       (is (= 2 (k/get backend :audit nil {:sync? true})))

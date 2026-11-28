@@ -54,22 +54,20 @@ All notable, user-visible changes to konserve are documented here.
   synchronous lock take checks whether or not the lock is free, as before. The
   flag is read when konserve loads; core.async reads it when it loads.
 - **A tiered store's cache fills no longer block core.async dispatch threads
-  while they wait for the cache lock.** A `:frontend-first` read that misses the
-  frontend starts a fill of the frontend that the read does not wait for. For a
-  synchronous read that fill waited for the cache lock by blocking its
-  core.async dispatch thread; while an asynchronous operation held the lock,
-  more cold reads than dispatch threads stalled the pool, including the holder
-  that would release the lock. Fills now park on the lock in either read mode;
-  the frontend write is still synchronous for a synchronous read. Under
+  while they wait for the cache lock (JVM).** A `:frontend-first` read that
+  misses the frontend starts a fill of the frontend that the read does not wait
+  for. For a synchronous read that fill waited for the cache lock by blocking
+  its core.async dispatch thread; while an asynchronous operation held the
+  lock, more cold reads than dispatch threads stalled the pool, including the
+  holder that would release the lock. Fills now park on the lock in either read
+  mode; the frontend write is still synchronous for a synchronous read. Under
   `clojure.core.async.go-checking` the blocking wait threw, so a synchronous
   read never warmed the cache; it now warms a frontend that is not itself a
-  tiered store. In ClojureScript a synchronous read's fill used to be dropped
-  when the lock was held; it now waits like an asynchronous one, and so shares
-  its known gap: a delete, batch or binary write, or a write under another
-  policy does not advance the cache generation, so a fill queued before it can
-  write back the older value. Work in a fill that blocks by itself (a tiered
-  frontend, or a write hook that writes synchronously to the store while the
-  lock is held) can still hold a dispatch thread.
+  tiered store. Work in a fill that blocks by itself (a single-key fill into a
+  write-through tiered frontend, or a write hook that writes synchronously to
+  the store while the lock is held) can still hold a dispatch thread.
+  ClojureScript is unchanged: a synchronous read's fill is dropped when the
+  lock is held.
 - **A throwing write hook never reaches the writer.** Hooks run after the write
   has committed, but the catch covered `Exception` only (JVM) and `js/Error`
   only (CLJS), so an `Error` such as core.async's `AssertionError` on an
