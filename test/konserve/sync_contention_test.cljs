@@ -2,8 +2,7 @@
   "ClojureScript cannot wait synchronously for a lock held by an asynchronous
    operation: the holder can only finish on the event loop a waiting caller
    would occupy."
-  (:require [cljs.core.async :refer [go <! timeout]]
-            [cljs.test :refer [deftest is testing async]]
+  (:require [cljs.test :refer [deftest is testing]]
             [konserve.core :as k]
             [konserve.impl.mutex :as mutex]
             [konserve.memory :refer [new-mem-store]]
@@ -26,29 +25,27 @@
     (testing "once the key is free the synchronous operation runs"
       (is (= 1 (k/get store :k nil {:sync? true}))))))
 
-(deftest a-write-through-write-during-a-fill-keeps-the-cache-coherent
+(deftest a-write-through-write-during-a-fill-evicts-the-key
   (testing "a synchronous write-through write commits to the backend, then
             updates the frontend under the store's cache lock. If an async fill
-            holds that lock, the write cannot wait for it: it applies the update
-            and evicts the key again once the holder is done, in case the
-            holder writes the old value back when it resumes"
-    (async done
-           (let [frontend (new-mem-store (atom {}) {:sync? true})
-                 backend (new-mem-store (atom {}) {:sync? true})
-                 store (tiered/connect-tiered-store frontend backend :opts {:sync? true})
-                 lock (:cache-lock store)]
-             (k/assoc store :k 1 {:sync? true})
-             (is (= 1 (k/get frontend :k nil {:sync? true})) "cached")
-             (mutex/try-acquire! lock)                ; held, as by a parked async fill
-             (is (some? (k/assoc store :k 2 {:sync? true})) "the write succeeds")
-             (is (= 2 (k/get backend :k nil {:sync? true})))
-             (is (= 2 (k/get store :k nil {:sync? true})) "and is read back at once")
-             ;; the parked fill resumes and writes the value it read earlier
-             (k/assoc frontend :k 1 {:sync? true})
-             (mutex/release! lock)
-             (go
-               (<! (timeout 50))
-               (is (= 2 (k/get store :k nil {:sync? true}))
-                   "the deferred eviction removed the fill's stale value")
-               (is (not (mutex/held? lock)))
-               (done))))))
+            holds that lock, the write cannot wait for it: it evicts the key,
+            so the next read goes to the backend"
+    (let [frontend (new-mem-store (atom {}) {:sync? true})
+          backend (new-mem-store (atom {}) {:sync? true})
+          store (tiered/connect-tiered-store frontend backend :opts {:sync? true})
+          lock (:cache-lock store)]
+      (k/assoc store :k 1 {:sync? true})
+      (is (= 1 (k/get frontend :k nil {:sync? true})) "cached")
+      (mutex/try-acquire! lock)                     ; held, as by a parked async fill
+      (try
+        (is (some? (k/assoc store :k 2 {:sync? true})) "the write succeeds")
+        (is (= 2 (k/get backend :k nil {:sync? true})))
+        (is (not (k/exists? frontend :k {:sync? true})) "the key is evicted")
+        (testing "an update is not replayed against the frontend's value"
+          (k/assoc backend :n 10 {:sync? true})
+          (k/update store :n (fnil inc 0) {:sync? true})
+          (is (= 11 (k/get backend :n nil {:sync? true})))
+          (is (not (k/exists? frontend :n {:sync? true}))))
+        (finally (mutex/release! lock)))
+      (is (= 2 (k/get store :k nil {:sync? true})))
+      (is (= 11 (k/get store :n nil {:sync? true}))))))

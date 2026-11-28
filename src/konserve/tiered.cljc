@@ -395,23 +395,6 @@
         ;; completion in ordinary mode while the detached fill continues.
         (async+sync (:sync? opts) *default-sync-translation* (go-try- true))))))
 
-#?(:cljs
-   (defn- evict-after-holder!
-     "Evict `key` from the frontend once the cache lock's current holder is
-      done. See the ClojureScript branch of `update-frontend-after-backend`."
-     [frontend-store cache-lock cache-generation key opts]
-     (go
-       (try
-         (let [w (mutex/acquire cache-lock)]
-           (async/<! (mutex/wait-chan w))
-           (try
-             (swap! cache-generation inc)
-             (<?- (-dissoc frontend-store key (frontend-opts (clojure.core/assoc opts :sync? false))))
-             (finally
-               (mutex/release! cache-lock))))
-         (catch :default e
-           (log/warn :konserve/tiered-deferred-eviction-failed {:key key :error e}))))))
-
 (defn ^:private update-frontend-after-backend
   "Order a frontend mutation after all older read-through cache fills. `key` is
    the blob the mutation touches."
@@ -421,12 +404,14 @@
     #?(:cljs
        ;; ClojureScript cannot wait for the lock synchronously, and the backend
        ;; write has already committed, so refusing would leave the frontend
-       ;; serving the old value. A holder is an asynchronous fill or write
-       ;; parked on the event loop: it cannot run while this does. So: advance
-       ;; the generation (a fill that has not checked it yet skips its write),
-       ;; apply the mutation now, and evict the key again once the holder is
-       ;; done, in case the holder was a fill past its check that writes the
-       ;; old value when it resumes.
+       ;; serving the old value. The holder is an asynchronous operation parked
+       ;; on the event loop, which cannot run while this does. Advance the
+       ;; generation (a fill that has not checked it yet skips its write) and
+       ;; evict the key, so the next read goes to the backend. The mutation is
+       ;; not replayed against the frontend: an update function would run
+       ;; against the frontend's value, not the backend's. A fill that already
+       ;; passed its check can still write its older value when it resumes, as
+       ;; before this lock.
        (if (mutex/try-acquire! cache-lock)
          (try
            (swap! cache-generation inc)
@@ -435,9 +420,7 @@
              (mutex/release! cache-lock)))
          (do
            (swap! cache-generation inc)
-           (let [result (update-fn)]
-             (evict-after-holder! frontend-store cache-lock cache-generation key opts)
-             result)))
+           (-dissoc frontend-store key (frontend-opts opts))))
        :default
        (do
          (take-cache-lock-sync! cache-lock)
