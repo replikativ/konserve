@@ -48,7 +48,9 @@ All notable, user-visible changes to konserve are documented here.
   frontend `multi-assoc` evicts its keys instead of only logging, and a failed
   eviction throws `:konserve/tiered-cache-invalidation-failed` with
   `:backend-committed? true`, naming the keys under `:keys` (and, for one
-  key, `:key` as before).
+  key, `:key` as before). On ClojureScript a synchronous write that finds the
+  lock held still only evicts, so a fill already past its check can restore
+  old values, as for `assoc-in`.
 - **`batch-dissoc` on a lock-free store (LMDB) accepts every key the store
   accepts.** It ordered its per-key locks by hashing each key, also on lock-free
   stores, which take no locks: hasch cannot hash some key types, e.g.
