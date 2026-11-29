@@ -162,6 +162,38 @@
                (try (take-result (k/batch-dissoc store [nil] {:sync? sync?}) sync?)
                     (catch Exception e (:type (ex-data e))))))))))
 
+(deftest default-store-derives-batches-from-atomic-multi-delete
+  (testing "a backing with only atomic multi-key deletes (JDBC, Redis, RocksDB,
+            DynamoDB) serves a non-atomic batch in chunks of at most 100 keys;
+            a failed chunk is reported, the others still run"
+    (doseq [sync? [true false]]
+      (let [calls (atom [])
+            fail-chunk (atom nil)
+            backing (reify layout/PMultiWriteBackingStore
+                      (-multi-write-blobs [_ _ _] (throw (ex-info "unused" {})))
+                      (-multi-delete-blobs [_ keys env]
+                        (swap! calls conj (count keys))
+                        (async+sync (:sync? env) *default-sync-translation*
+                                    (go-try-
+                                     (when (= (count @calls) @fail-chunk)
+                                       (throw (ex-info "chunk failed" {})))
+                                     (into {} (map (fn [k] [k true])) keys)))))
+            store (defaults/map->DefaultStore {:backing backing :config {:in-place? true}
+                                               :locks (atom {})})
+            keys (mapv #(keyword (str "k" %)) (range 250))]
+        (is (k/batch-delete-capable? store))
+        (is (= (set keys) (take-result (k/batch-dissoc store keys {:sync? sync?}) sync?)))
+        (is (= [100 100 50] @calls))
+        (reset! calls [])
+        (reset! fail-chunk 2)
+        (let [data (try (take-result (k/batch-dissoc store keys {:sync? sync?}) sync?)
+                        nil
+                        (catch Exception e (ex-data e)))]
+          (is (= :konserve/batch-delete-incomplete (:type data)))
+          (is (= 150 (count (:deleted data))))
+          (is (= 100 (count (:failed data)))))
+        (is (empty? @(:locks store)) "locks released after a partial failure")))))
+
 (deftest default-store-validates-and-reads-physical-metadata-pages
   (let [path (str "/tmp/konserve-page-" (random-uuid))
         store (fs/connect-fs-store path :opts {:sync? true})

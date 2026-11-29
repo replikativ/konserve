@@ -2,15 +2,21 @@
 
 All notable, user-visible changes to konserve are documented here.
 
-## Unreleased GC sweep changes
-
-- Add non-atomic native batch deletion and paginated metadata capabilities independently of atomic multi-key writes.
-- Sweep supports bounded fallback concurrency, cancellation, and statistics-only results. Partial deletion failures are propagated and launched fallback operations are drained.
-
-
 ## Unreleased
 
 ### Added
+- **Paged GC sweeps and non-atomic batch deletion.** `konserve.gc/sweep!`
+  reads key metadata one page at a time where a store supports it
+  (`PKeyPage`; `k/key-page`), instead of materializing every key, and deletes
+  through `k/batch-dissoc` (`PBatchDelete`), a non-atomic batch independent of
+  the atomic `multi-*` operations: missing keys count as deleted, and a
+  partial failure throws with `:deleted` and `:failed`. `DefaultStore` serves
+  it from a backing's native batch delete (`PBatchDeleteBackingStore`), or
+  from its atomic `-multi-delete-blobs` in chunks of 100 keys (JDBC, Redis,
+  RocksDB, DynamoDB), for in-place backings. The sweep keeps its arities and
+  adds bounded fallback concurrency, cancellation and a statistics-only
+  result. A scan is not a snapshot: the write-guard cutoff must still be read
+  before marking.
 - **Authenticated encryption with `:aes-gcm`.** AES-256-GCM encrypts complete
   serialized metadata and value segments, with fresh per-segment salt and
   associated data binding ciphertext to its layout version, key and slot.
