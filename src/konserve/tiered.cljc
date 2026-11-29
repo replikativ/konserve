@@ -454,9 +454,9 @@
       (async+sync (:sync? opts) *default-sync-translation* (go-try- true)))))
 
 (defn ^:private update-frontend-after-backend
-  "Order a frontend mutation after all older read-through cache fills. `key` is
-   the blob the mutation touches."
-  [frontend-store key cache-lock cache-generation update-fn opts]
+  "Order a frontend mutation after all older read-through cache fills. `keys`
+   are the blobs the mutation touches."
+  [frontend-store keys cache-lock cache-generation update-fn opts]
   ;; lock taken before the `try`, as in `populate-frontend`
   (if (:sync? opts)
     #?(:cljs
@@ -478,7 +478,8 @@
              (mutex/release! cache-lock)))
          (do
            (swap! cache-generation inc)
-           (-dissoc frontend-store key (frontend-opts opts))))
+           (doseq [key keys]
+             (-dissoc frontend-store key (frontend-opts opts)))))
        :default
        (do
          (take-cache-lock-sync! cache-lock)
@@ -505,26 +506,34 @@
        (finally
          (mutex/release! cache-lock))))))
 
+(defn ^:private dissoc-frontend-keys
+  [frontend-store keys opts]
+  (async+sync (:sync? opts)
+              *default-sync-translation*
+              (go-try-
+               (doseq [key keys]
+                 (<?- (-dissoc frontend-store key (frontend-opts opts)))))))
+
 (defn ^:private invalidate-frontend
-  "Synchronously evict `key` from the frontend after the backend committed.
+  "Synchronously evict `keys` from the frontend after the backend committed.
 
    A failed eviction is not a harmless cache error: a `:frontend-first` read
    could otherwise return the pre-write value indefinitely after the caller was
    told its durable write succeeded. Raise an explicit PARTIAL outcome instead
    of claiming coherence; the backend write has already landed."
-  [frontend-store cache-lock cache-generation key opts]
+  [frontend-store cache-lock cache-generation keys opts]
   (async+sync (:sync? opts)
               *default-sync-translation*
               (go-try-
                (try
                  (<?- (update-frontend-after-backend
-                       frontend-store key cache-lock cache-generation
-                       #(-dissoc frontend-store key (frontend-opts opts))
+                       frontend-store keys cache-lock cache-generation
+                       #(dissoc-frontend-keys frontend-store keys opts)
                        opts))
                  (catch #?(:clj Exception :cljs js/Error) e
                    (throw (ex-info "The backend write committed, but the tiered frontend could not be invalidated."
                                    {:type               :konserve/tiered-cache-invalidation-failed
-                                    :key                key
+                                    :keys               keys
                                     :backend-committed? true}
                                    e)))))))
 
@@ -709,10 +718,10 @@
                        ;; stale frontend can compute a DIFFERENT value (and runs
                        ;; caller code twice). Evict the whole blob; the next read
                        ;; refills it from the authoritative backend.
-                       (<?- (invalidate-frontend frontend-store cache-lock cache-generation (first key-vec) opts))
+                       (<?- (invalidate-frontend frontend-store cache-lock cache-generation [(first key-vec)] opts))
                        (try
                          (<?- (update-frontend-after-backend
-                               frontend-store (first key-vec) cache-lock cache-generation
+                               frontend-store [(first key-vec)] cache-lock cache-generation
                                #(replay-unless-partial
                                  frontend-store read-policy key-vec true
                                  (fn [] (-update-in frontend-store key-vec meta-up-fn up-fn (frontend-opts opts)))
@@ -721,7 +730,7 @@
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
                            (log/warn :konserve/tiered-frontend-update-failed {:key key-vec :error e})
-                           (<?- (invalidate-frontend frontend-store cache-lock cache-generation (first key-vec) opts)))))
+                           (<?- (invalidate-frontend frontend-store cache-lock cache-generation [(first key-vec)] opts)))))
                      backend-result)
 
                    :write-behind
@@ -756,10 +765,10 @@
                        ;; backend's revision stream. Eviction is also correct for a
                        ;; nested assoc: replaying it against a stale outer value
                        ;; would preserve fields the backend no longer has.
-                       (<?- (invalidate-frontend frontend-store cache-lock cache-generation (first key-vec) opts))
+                       (<?- (invalidate-frontend frontend-store cache-lock cache-generation [(first key-vec)] opts))
                        (try
                          (<?- (update-frontend-after-backend
-                               frontend-store (first key-vec) cache-lock cache-generation
+                               frontend-store [(first key-vec)] cache-lock cache-generation
                                #(replay-unless-partial
                                  frontend-store read-policy key-vec (boolean (next key-vec))
                                  (fn [] (-assoc-in frontend-store key-vec meta-up-fn val (frontend-opts opts)))
@@ -768,7 +777,7 @@
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
                            (log/warn :konserve/tiered-frontend-assoc-failed {:key key-vec :error e})
-                           (<?- (invalidate-frontend frontend-store cache-lock cache-generation (first key-vec) opts)))))
+                           (<?- (invalidate-frontend frontend-store cache-lock cache-generation [(first key-vec)] opts)))))
                      backend-result)
 
                    :write-behind
@@ -795,11 +804,12 @@
                  (if (= write-policy :frontend-only)
                    ;; Cache mode: delete from the frontend only; never touch the backend.
                    (<?- (-dissoc frontend-store key opts))
-                   ;; Otherwise remove from both stores
-                   (let [backend-result (-dissoc backend-store key opts)
-                         frontend-result (-dissoc frontend-store key opts)]
-                     (<?- frontend-result)
-                     (<?- backend-result))))))
+                   ;; Otherwise the backend first, then the frontend under the
+                   ;; cache lock: a read-through fill that read the key before
+                   ;; this delete must not put it back into the frontend.
+                   (let [backend-result (<?- (-dissoc backend-store key opts))]
+                     (<?- (invalidate-frontend frontend-store cache-lock cache-generation [key] opts))
+                     backend-result)))))
 
   PBinaryKeyValueStore
   (-bget [_this key locked-cb opts]
@@ -889,11 +899,19 @@
                 (go-try-
                  (case write-policy
                    :write-through
-                   (let [backend-result (<?- (-multi-assoc backend-store kvs meta-up-fn opts))]
+                   ;; As `-assoc-in`: the frontend write is ordered after older
+                   ;; read-through fills, which could otherwise write the
+                   ;; values they read before this write over it.
+                   (let [backend-result (<?- (-multi-assoc backend-store kvs meta-up-fn opts))
+                         ks (vec (kv-keys kvs))]
                      (try
-                       (<?- (-multi-assoc frontend-store kvs meta-up-fn opts))
+                       (<?- (update-frontend-after-backend
+                             frontend-store ks cache-lock cache-generation
+                             #(-multi-assoc frontend-store kvs meta-up-fn (frontend-opts opts))
+                             opts))
                        (catch #?(:clj Exception :cljs js/Error) e
-                         (log/warn :konserve/tiered-frontend-multi-assoc-failed {:kvs-keys (kv-keys kvs) :error e})))
+                         (log/warn :konserve/tiered-frontend-multi-assoc-failed {:kvs-keys ks :error e})
+                         (<?- (invalidate-frontend frontend-store cache-lock cache-generation ks opts))))
                      backend-result)
 
                    :write-behind
@@ -926,11 +944,10 @@
                  (if (= write-policy :frontend-only)
                    ;; Cache mode: delete from the frontend only; never touch the backend.
                    (<?- (-multi-dissoc frontend-store keys-to-remove opts))
+                   ;; as `-dissoc`
                    (let [backend-result (<?- (-multi-dissoc backend-store keys-to-remove opts))]
-                     (try
-                       (<?- (-multi-dissoc frontend-store keys-to-remove opts))
-                       (catch #?(:clj Exception :cljs js/Error) e
-                         (log/warn :konserve/tiered-frontend-multi-dissoc-failed {:keys keys-to-remove :error e})))
+                     (<?- (invalidate-frontend frontend-store cache-lock cache-generation
+                                               (vec keys-to-remove) opts))
                      backend-result)))))
 
   (-multi-get [_this keys opts]

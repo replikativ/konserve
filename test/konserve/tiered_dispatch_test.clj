@@ -119,3 +119,28 @@
         (is (= 1 (await-count #(if (mutex/held? lock) 0 1) 1 2000))
             "the fill took the lock and gave it back")
         (is (not (k/exists? frontend :k {:sync? true})) "and wrote nothing")))))
+
+(deftest a-write-through-write-lands-after-an-older-fill
+  (doseq [[op write expected] [[:multi-assoc #(k/multi-assoc %1 {:k :new} %2) :new]
+                               [:multi-dissoc #(k/multi-dissoc %1 [:k] %2) ::absent]
+                               [:dissoc #(k/dissoc %1 :k %2) ::absent]]
+          sync? [false true]]
+    (testing (str op " :sync? " sync? ": a fill that read the old value before
+              the write is queued on the cache lock; the write is ordered after
+              it, so the fill cannot overwrite the write in the frontend")
+      (let [{:keys [frontend backend store]} (tiered-store)
+            lock (:cache-lock store)
+            opts {:sync? sync?}
+            run #(let [r (write store opts)] (if sync? r (a/<!! r)))]
+        (k/assoc backend :k :old {:sync? true})
+        (is (mutex/try-acquire! lock))
+        (let [written (try
+                        (is (= :old (k/get store :k nil {:sync? true})))
+                        (is (= 1 (await-count #(count (:waiters @lock)) 1 2000)) "the fill is queued")
+                        (future (run))
+                        (finally
+                          (mutex/release! lock)))]
+          (is (not= ::timeout (deref written 5000 ::timeout)) "the write finished"))
+        (is (= 1 (await-count #(if (mutex/held? lock) 0 1) 1 2000)))
+        (is (= expected (k/get frontend :k ::absent {:sync? true})) "the frontend holds the write")
+        (is (= expected (k/get store :k ::absent {:sync? true})))))))
