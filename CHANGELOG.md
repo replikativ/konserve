@@ -62,10 +62,11 @@ All notable, user-visible changes to konserve are documented here.
   entries, so clear it if nested reads or writes were used. Present since the
   tiered store was added. A read is now a cache hit when the frontend holds the
   key, whatever the path finds in its value, and a miss caches the key's whole
-  value. A write-through nested write or update to a key the frontend does not
-  hold leaves it uncached instead of replaying (an update replayed on an empty
-  frontend ran the function on nothing: backend `10`, `(update store k inc)`
-  cached `1`); a key the frontend holds is replayed onto as before. Still
+  value. A write-through nested write to a key the frontend does not hold
+  leaves it uncached instead of replaying, and a top-level update caches the
+  value the backend stored (replayed on an empty frontend it ran the function
+  on nothing: backend `10`, `(update store k inc)` cached `1`); a key the
+  frontend holds is replayed onto as before. Still
   open: under `:write-behind` and `:frontend-only` a nested write or update to
   a key the frontend does not hold caches the written path alone.
 - **A tiered store's cache fills no longer block core.async dispatch threads
