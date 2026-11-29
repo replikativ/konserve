@@ -566,6 +566,8 @@
              (= 2 (count backend-result)))
     #(-assoc-in frontend-store key-vec meta-up-fn (second backend-result) (frontend-opts opts))))
 
+(declare ^:private tiered-store?)
+
 (defrecord TieredStore [frontend-store backend-store write-policy read-policy locks cache-lock cache-generation config]
   PConditionalWrite
   ;; Only `:write-through` can honour this, and only if the backend can.
@@ -653,7 +655,7 @@
                      ;; Any other frontend is read for the whole key, one
                      ;; atomic read, and the path looked up in it.
                      (let [k (first key-vec)
-                           [tag v] (if (and (next key-vec) (instance? TieredStore frontend-store))
+                           [tag v] (if (and (next key-vec) (tiered-store? frontend-store))
                                      (let [r (<?- (-get-in frontend-store key-vec ::missing opts))]
                                        (cond
                                          (not= r ::missing) [:hit r]
@@ -964,6 +966,12 @@
 
                    :frontend-only
                    (<?- (-multi-get frontend-store keys opts)))))))
+
+(defn- tiered-store?
+  "Whether `store` is a tiered store; declared above the record, whose
+   methods use it inside `go`, where the record class does not resolve."
+  [store]
+  (instance? TieredStore store))
 
 ;; Constructor function following konserve patterns
 (defn connect-tiered-store
