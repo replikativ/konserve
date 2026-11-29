@@ -979,7 +979,12 @@
                                                     ;; All callers use one order to avoid deadlock: the
                                                     ;; physical key, then the logical key, since keys such
                                                     ;; as \a and "a" share a physical key but not a lock.
-                                                    (doseq [key (sort-by (juxt #(str (hasch/uuid %)) pr-str) keys)]
+                                                    ;; A lock-free store takes no locks, so its keys are
+                                                    ;; not hashed (hasch cannot hash every key type such a
+                                                    ;; store accepts, e.g. java.time.Instant).
+                                                    (doseq [key (if (lock-free? store)
+                                                                  []
+                                                                  (sort-by (juxt #(str (hasch/uuid %)) pr-str) keys))]
                                                       (let [lock (get-lock store key)
                                                             acquired (volatile! false)]
                                                         ;; counted as held once taken; until then the registry
