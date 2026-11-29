@@ -202,6 +202,22 @@
         (is (= #{instant :b} (take-result (k/batch-dissoc store [instant :b] {:sync? sync?}) sync?)))
         (is (= #{instant :b} @(:deleted store)))))))
 
+(deftest a-dissoc-hook-may-read-another-key-of-its-batch
+  (testing "hooks run after the batch's locks are released: a hook that reads
+            another key of the same batch waited on a lock its own batch held"
+    (doseq [sync? [true false]]
+      (let [store (fixture {})
+            seen (atom [])]
+        (doseq [key [:a :b]] (k/assoc (:delegate store) key key {:sync? true}))
+        (k/add-write-hook! store :reader
+                           (fn [{:keys [key]}]
+                             (swap! seen conj [key (k/get store (if (= key :a) :b :a) :none {:sync? true})])))
+        (is (= #{:a :b}
+               (deref (future (take-result (k/batch-dissoc store [:a :b] {:sync? sync?}) sync?))
+                      5000 :deadlocked)))
+        (is (= #{[:a :none] [:b :none]} (set @seen)) "the hook saw the other key gone")
+        (is (empty? @(:locks store)))))))
+
 (deftest default-store-derives-batches-from-atomic-multi-delete
   (testing "a backing with only atomic multi-key deletes (JDBC, Redis, RocksDB,
             DynamoDB) serves a non-atomic batch in chunks of at most 100 keys;

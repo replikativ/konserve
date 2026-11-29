@@ -975,54 +975,60 @@
      (async+sync (:sync? opts) *default-sync-translation*
                  (konserve.metrics/measured-go store :batch-dissoc :api
                                                (go-try-
-                                                (let [held (atom [])]
-                                                  (try
-                                                    ;; All callers use one order to avoid deadlock: the
-                                                    ;; physical key, then the logical key, since keys such
-                                                    ;; as \a and "a" share a physical key but not a lock.
-                                                    ;; A lock-free store takes no locks, so its keys are
-                                                    ;; not hashed (hasch cannot hash every key type such a
-                                                    ;; store accepts, e.g. java.time.Instant).
-                                                    (doseq [key (if (lock-free? store)
-                                                                  []
-                                                                  (sort-by (juxt #(str (hasch/uuid %)) pr-str) keys))]
-                                                      (let [lock (get-lock store key)
-                                                            acquired (volatile! false)]
-                                                        ;; counted as held once taken; until then the registry
-                                                        ;; reference is returned in a `finally`, which a killed
-                                                        ;; Jolt fiber still runs (it skips `catch`)
-                                                        (try
-                                                          (if (:sync? opts)
-                                                            (wait lock)
-                                                            (let [w (mutex/acquire lock)
-                                                                  done (volatile! false)]
-                                                              (try
-                                                                (clojure.core.async/<! (mutex/wait-chan w))
-                                                                (vreset! done true)
-                                                                (finally
-                                                                  (when-not @done (mutex/abandon! lock w))))))
-                                                          (vreset! acquired true)
-                                                          (finally
-                                                            (when-not @acquired (release-lock store key))))
-                                                        (swap! held conj [key lock])))
-                                                    (let [{:keys [deleted failed] :as result}
-                                                          (if (empty? keys) {:deleted #{} :failed {}}
-                                                              (<?- (protocols/-batch-delete store keys opts)))]
-                                                      (when-not (and (set? deleted) (map? failed)
-                                                                     (= (set keys) (into deleted (clojure.core/keys failed)))
-                                                                     (not-any? #(contains? failed %) deleted))
-                                                        (throw (ex-info "Batch deletion result did not account for every requested key."
-                                                                        {:type :konserve/batch-delete-invalid-result})))
-                                                      (doseq [key deleted]
-                                                        (invoke-write-hooks! store {:api-op :dissoc :key key}))
-                                                      (when (seq failed)
-                                                        (throw (ex-info "Native batch deletion partially failed."
-                                                                        (clojure.core/assoc result :type :konserve/batch-delete-incomplete))))
-                                                      deleted)
-                                                    (finally
-                                                      (doseq [[key lock] (reverse @held)]
-                                                        (mutex/release! lock)
-                                                        (release-lock store key)))))))))))
+                                                (let [held (atom [])
+                                                      ;; the result is taken and checked while the locks are held;
+                                                      ;; hooks run after they are released, so a hook may read or
+                                                      ;; write other keys of the batch without waiting on its own
+                                                      ;; batch's locks
+                                                      {:keys [deleted failed] :as result}
+                                                      (try
+                                                        ;; All callers use one order to avoid deadlock: the
+                                                        ;; physical key, then the logical key, since keys such
+                                                        ;; as \a and "a" share a physical key but not a lock.
+                                                        ;; A lock-free store takes no locks, so its keys are
+                                                        ;; not hashed (hasch cannot hash every key type such a
+                                                        ;; store accepts, e.g. java.time.Instant).
+                                                        (doseq [key (if (lock-free? store)
+                                                                      []
+                                                                      (sort-by (juxt #(str (hasch/uuid %)) pr-str) keys))]
+                                                          (let [lock (get-lock store key)
+                                                                acquired (volatile! false)]
+                                                            ;; counted as held once taken; until then the registry
+                                                            ;; reference is returned in a `finally`, which a killed
+                                                            ;; Jolt fiber still runs (it skips `catch`)
+                                                            (try
+                                                              (if (:sync? opts)
+                                                                (wait lock)
+                                                                (let [w (mutex/acquire lock)
+                                                                      done (volatile! false)]
+                                                                  (try
+                                                                    (clojure.core.async/<! (mutex/wait-chan w))
+                                                                    (vreset! done true)
+                                                                    (finally
+                                                                      (when-not @done (mutex/abandon! lock w))))))
+                                                              (vreset! acquired true)
+                                                              (finally
+                                                                (when-not @acquired (release-lock store key))))
+                                                            (swap! held conj [key lock])))
+                                                        (let [result (if (empty? keys) {:deleted #{} :failed {}}
+                                                                       (<?- (protocols/-batch-delete store keys opts)))
+                                                              {:keys [deleted failed]} result]
+                                                          (when-not (and (set? deleted) (map? failed)
+                                                                         (= (set keys) (into deleted (clojure.core/keys failed)))
+                                                                         (not-any? #(contains? failed %) deleted))
+                                                            (throw (ex-info "Batch deletion result did not account for every requested key."
+                                                                            {:type :konserve/batch-delete-invalid-result})))
+                                                          result)
+                                                        (finally
+                                                          (doseq [[key lock] (reverse @held)]
+                                                            (mutex/release! lock)
+                                                            (release-lock store key))))]
+                                                  (doseq [key deleted]
+                                                    (invoke-write-hooks! store {:api-op :dissoc :key key}))
+                                                  (when (seq failed)
+                                                    (throw (ex-info "Native batch deletion partially failed."
+                                                                    (clojure.core/assoc result :type :konserve/batch-delete-incomplete))))
+                                                  deleted))))))
 
 (defn append
   "Append the Element to the log at the given key or create a new append log there.
