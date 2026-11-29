@@ -53,6 +53,35 @@ All notable, user-visible changes to konserve are documented here.
   as `<!!` does; one that finds the lock free proceeds. The tiered cache's
   synchronous lock take checks whether or not the lock is free, as before. The
   flag is read when konserve loads; core.async reads it when it loads.
+- **A tiered store with `:read-policy :frontend-first` caches a key's whole
+  value or nothing (reads, and `:write-through` writes).** A cold nested read
+  (`get-in [:k :a]`) cached `{:a ...}` as the value of `:k`; a read whose path
+  the cached value lacked wrote the backend's path into it; and a
+  write-through nested write (`assoc-in`, `update-in`) to a key the frontend
+  did not hold cached only the written path. Later reads of `:k` took that as
+  the whole value and lost every other field. Present since the tiered store
+  was added. A read is now a cache hit when the frontend holds the key,
+  whatever the path finds in its value (a path the value lacks returns the
+  caller's not-found value; a file-store frontend answered `nil`), and a cold
+  read of a path that
+  resolves caches the key's whole value; its frontend write hook reports `[k]`
+  and that value. A frontend that is itself a tiered store therefore receives
+  whole values, into its own backend too under `:write-through`: it is a cache
+  of this store's backend. Such a frontend is asked for a nested path rather
+  than the whole key, so a read of a path that resolves nowhere starts no fill
+  in it either. A write-through nested write (without a revision
+  option, which evicts as before) to a key the frontend does not hold leaves
+  it uncached instead of replaying, and a top-level update caches the value
+  the backend stored (replayed on an empty frontend, it ran the function on
+  nothing: backend `10`, `(update store k (fnil inc 0))` cached `1`); a key the
+  frontend holds is replayed onto as before. A persistent frontend (IndexedDB,
+  a file store) keeps partial entries written before the upgrade; under
+  `:write-through` or `:write-around` its entries are disposable and can be
+  cleared, but under `:write-behind` or `:frontend-only` it may hold the only
+  copy of recent writes. Still open: under `:write-behind` and
+  `:frontend-only` a nested write or update to a key the frontend does not hold
+  caches the written path alone, and a fill writes `:edn` metadata whatever
+  the backend's metadata says.
 - **A tiered store's cache fills no longer block core.async dispatch threads
   while they wait for the cache lock (JVM).** A `:frontend-first` read that
   misses the frontend starts a fill of the frontend that the read does not wait
@@ -66,8 +95,7 @@ All notable, user-visible changes to konserve are documented here.
   tiered store, as it does without go-checking, and so with the same known
   gaps: a delete, batch or binary write, or a write under another policy does
   not advance the cache generation, so a fill queued before one can write the
-  older value back; and a cold nested-path read (`get-in [:k :a]`) caches only
-  that path, which later whole-key reads take for the full value. Work in a fill that blocks by itself (a single-key fill into a
+  older value back. Work in a fill that blocks by itself (a single-key fill into a
   write-through tiered frontend, or a write hook that writes synchronously to
   the store while the lock is held) can still hold a dispatch thread.
   ClojureScript is unchanged: a synchronous read's fill is dropped when the
