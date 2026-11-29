@@ -5,11 +5,11 @@
   (:refer-clojure :exclude [assoc-in assoc exists? dissoc get get-in
                             keys update-in update])
   (:require [konserve.protocols :refer [-get-in -assoc-in
-                                        -update-in -dissoc -get-write-hooks]]
+                                        -update-in -dissoc]]
             #?(:clj [clojure.core.cache :as cache]
                :cljs [cljs.cache :as cache])
             [konserve.core #?@(:clj (:refer [go-locked locked])) :as core]
-            [konserve.utils :refer [meta-update invoke-write-hooks! read-back-value? #?(:clj async+sync) *default-sync-translation*]
+            [konserve.utils :refer [meta-update invoke-write-hooks! #?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             [replikativ.logging :as log]
             [superv.async :refer [go-try- <?-]]
@@ -201,27 +201,10 @@
                   (swap! cache cache/evict key)
                   (when had-key?
                     (swap! cache cache/miss key new-val))
-                  ;; the key's whole value, read back for a nested write, as
-                  ;; konserve.core reports it
-                  (when-let [hooks (-get-write-hooks store)]
-                    (when (seq @hooks)
-                      (let [missing #?(:clj (Object.) :cljs (js-obj))
-                            [threw? value] (if (next key-vec)
-                                             (try
-                                               [false (<?- (-get-in store [key] missing {:sync? (:sync? opts)}))]
-                                               ;; anything thrown, also a non-error in ClojureScript
-                                               (catch #?(:clj Throwable :cljs :default) e
-                                                 [true e]))
-                                             [false val])
-                            read? (and (not threw?)
-                                       (or (not (next key-vec)) (read-back-value? value missing)))]
-                        (if read?
-                          (invoke-write-hooks! store {:api-op :assoc-in
-                                                      :key key
-                                                      :key-vec key-vec
-                                                      :value value})
-                          (log/warn :konserve/write-hook-value-unavailable
-                                    {:key-vec key-vec :error value})))))
+                  (invoke-write-hooks! store {:api-op :assoc-in
+                                              :key key
+                                              :key-vec key-vec
+                                              :value val})
                   (revision-result old-val new-val revision opts))))))
 
 (defn assoc

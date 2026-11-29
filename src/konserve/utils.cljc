@@ -143,21 +143,6 @@
   (and (satisfies? protocols/PWriteHookStore store)
        (some? (protocols/-get-write-hooks store))))
 
-(defn read-back-value?
-  "Whether `v`, a key read back for a write hook after a nested write, is the
-   key's value. A nested write leaves an associative value (a map, vector,
-   record, or a custom associative type), so only such a value is: `nil` (an
-   asynchronous read whose channel closed empty), `missing` (the read's
-   not-found, the key deleted meanwhile) and an error delivered as a value (of
-   any class, from any JavaScript realm) are not. A check that itself throws
-   (a hostile JavaScript object) counts as no value."
-  [v missing]
-  (try
-    (and (not (identical? v missing))
-         (or (associative? v) (coll? v)))
-    (catch #?(:clj Throwable :cljs :default) _
-      false)))
-
 (defn invoke-write-hooks!
   "Invoke all registered write hooks with the operation details.
    Hooks are called synchronously after a successful write."

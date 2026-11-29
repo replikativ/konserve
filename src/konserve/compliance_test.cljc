@@ -376,14 +376,14 @@
              (is (= :hook-test (:key (second @hook-events))))
              (is (= [:hook-test :value] (:key-vec (second @hook-events))))
              (is (= {:value 43} (:value (second @hook-events)))
-                 "an update reports the key's whole value")
+                 "an update reports the key's whole value: its function cannot be replayed")
 
-            ;; A nested assoc-in reports the key's whole value too: a hook
-            ;; consumer replicates `:value` as the value of `:key`
+            ;; A nested assoc-in reports what it wrote at :key-vec, the leaf: a
+            ;; consumer that follows the store replays it there
              (<!! (k/assoc-in store [:hook-test :extra] 7 opts))
              (is (= 3 (count @hook-events)))
              (is (= [:hook-test :extra] (:key-vec (nth @hook-events 2))))
-             (is (= {:value 43 :extra 7} (:value (nth @hook-events 2))))
+             (is (= 7 (:value (nth @hook-events 2))))
 
             ;; Test dissoc triggers hook
              (<!! (k/dissoc store :hook-test opts))

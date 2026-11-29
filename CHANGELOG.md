@@ -53,16 +53,14 @@ All notable, user-visible changes to konserve are documented here.
   as `<!!` does; one that finds the lock free proceeds. The tiered cache's
   synchronous lock take checks whether or not the lock is free, as before. The
   flag is read when konserve loads; core.async reads it when it loads.
-- **A nested `assoc-in`'s write hook reports the key's whole value.** The
-  event's `:value` was the written leaf, while `update-in` already reported the
-  key's whole value after the write. A consumer that replicates `:value` as the
-  value of `:key`, as konserve-sync does, published `(assoc-in store [:k :a] 1)`
-  as `:k → 1` to its subscribers. `:value` is now the key's value after the
-  write for `assoc-in` through `konserve.core` and `konserve.cache`: after a
-  nested write the key is read back under its lock, only when a hook is
-  registered. On a lock-free store or alongside a `multi-assoc`, which takes no
-  per-key lock, that can be a later value; a failed read is logged and that
-  event not delivered, and never fails the committed write.
+- **Write-hook `:value` is documented per operation.** For `assoc` and
+  `assoc-in` it is the value written at `:key-vec` (the leaf of a nested
+  write), so a consumer that follows the store replays it there with
+  `assoc-in`; for `update` and `update-in` it is the key's whole value after
+  the update, since the update function cannot be replayed. A consumer that
+  took a nested `assoc-in`'s `:value` as the key's whole value (konserve-sync
+  did) replicated the leaf as the key's value. The compliance test checks both
+  shapes for every store.
 - **A tiered store with `:read-policy :frontend-first` caches a key's whole
   value or nothing (reads, and `:write-through` writes).** A cold nested read
   (`get-in [:k :a]`) cached `{:a ...}` as the value of `:k`; a read whose path
