@@ -18,20 +18,20 @@
                                              PMultiKeyEDNValueStore
                                              PWriteHookStore]]
    #?(:clj [konserve.nio-helpers :as nio])
-   [konserve.impl.storage-layout :refer [-streaming-binary-write? -atomic-move -create-store -store-exists?
-                                         PBackingOpen -open-store
-                                         -copy -create-blob -delete-blob -blob-exists?
-                                         -keys -sync-store
-                                         -migratable -migrate -handle-foreign-key
-                                         -close -get-lock -sync
-                                         -read-header -read-meta -read-value -read-binary
-                                         -write-header -write-meta -write-value -write-binary
-                                         PBackingLock -release
-                                         PMultiWriteBackingStore -multi-write-blobs -multi-delete-blobs
-                                         PMultiReadBackingStore -multi-read-blobs
-                                         PReadMissSafe store-key-not-found?
-                                         default-version
-                                         parse-header create-header header-size]]
+   [konserve.impl.storage-layout :as layout :refer [-streaming-binary-write? -atomic-move -create-store -store-exists?
+                                                    PBackingOpen -open-store
+                                                    -copy -create-blob -delete-blob -blob-exists?
+                                                    -keys -sync-store
+                                                    -migratable -migrate -handle-foreign-key
+                                                    -close -get-lock -sync
+                                                    -read-header -read-meta -read-value -read-binary
+                                                    -write-header -write-meta -write-value -write-binary
+                                                    PBackingLock -release
+                                                    PMultiWriteBackingStore -multi-write-blobs -multi-delete-blobs
+                                                    PMultiReadBackingStore -multi-read-blobs
+                                                    PReadMissSafe store-key-not-found?
+                                                    default-version
+                                                    parse-header create-header header-size]]
    [konserve.utils  #?@(:clj [:refer [async+sync with-backing-io *default-sync-translation*]]
                         :cljs [:refer [*default-sync-translation*] :refer-macros [async+sync with-backing-io]])]
    [superv.async :refer [go-try- <?-]]
@@ -893,20 +893,25 @@
         ;; sentinel; everyone else keeps getting nil as before.
         (:not-found env))))))
 
+(def ^:private multi-delete-chunk
+  "Keys per atomic multi-delete when one serves a non-atomic batch delete:
+   within every backing's transaction limit (DynamoDB: 100 items)."
+  100)
+
 (defn io-operation
   "Read/Write blob. For better understanding use the flow-chart of konserve."
   [store serializers read-handlers write-handlers env]
   (with-backing-io [env (:backing store)]
     (run-io-operation store serializers read-handlers write-handlers env)))
 
-(defn- list-store-keys
+(defn- list-key-metadata
+  "The logical key metadata of `store-keys`, physical keys of the backing."
   [{:keys [backing]}
-   serializers read-handlers write-handlers {:keys [sync? config] :as env}]
+   serializers read-handlers write-handlers {:keys [sync? config] :as env} store-keys]
   (async+sync
    sync? *default-sync-translation*
    (go-try-
-    (let [serializer (get serializers (:default-serializer env))
-          store-keys (<?- (-keys backing env))]
+    (let [serializer (get serializers (:default-serializer env))]
       (loop [keys  #{}
              [store-key & store-keys] store-keys]
         (if store-key
@@ -944,9 +949,12 @@
 
 (defn list-keys
   "Return all keys in the store."
-  [store serializers read-handlers write-handlers env]
-  (with-backing-io [env (:backing store)]
-    (list-store-keys store serializers read-handlers write-handlers env)))
+  [{:keys [backing] :as store} serializers read-handlers write-handlers env]
+  (with-backing-io [env backing]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try-
+                 (let [keys (<?- (-keys backing env))]
+                   (<?- (list-key-metadata store serializers read-handlers write-handlers env keys)))))))
 
 (defn prepare-multi-assoc
   "Prepares multiple key-value pairs for writing to the backing store.
@@ -1191,6 +1199,64 @@
                   :sync? sync?
                   :buffer-size buffer-size
                   :msg {:type :read-all-keys-error}})))
+
+  protocols/PBatchDelete
+  (-supports-batch-delete? [_]
+    ;; Rename-mode backings may own backup/staging blobs as well. A raw batch
+    ;; must not bypass their recovery/locking discipline.
+    (and (:in-place? config)
+         (or (satisfies? layout/PBatchDeleteBackingStore backing)
+             (satisfies? PMultiWriteBackingStore backing))))
+  (-batch-delete [_ keys opts]
+    (with-backing-io [opts backing]
+      (async+sync (:sync? opts) *default-sync-translation*
+                  (go-try-
+                   (let [physical->logical (into {} (map (fn [k] [(key->store-key k) k])) keys)
+                         store-keys (vec (clojure.core/keys physical->logical))
+                         env (assoc opts :config config)
+                         result (if (satisfies? layout/PBatchDeleteBackingStore backing)
+                                  (<?- (layout/-batch-delete-blobs backing store-keys env))
+                                  ;; A backing with atomic multi-key deletes serves a
+                                  ;; non-atomic batch, in chunks its transactions accept
+                                  ;; (DynamoDB takes at most 100 items); a failed chunk
+                                  ;; is reported, the others still run.
+                                  (loop [[chunk & more] (partition-all multi-delete-chunk store-keys)
+                                         acc {:deleted #{} :failed {}}]
+                                    (if-not chunk
+                                      acc
+                                      (recur more
+                                             (try
+                                               (<?- (-multi-delete-blobs backing (vec chunk) env))
+                                               (update acc :deleted into chunk)
+                                               (catch #?(:clj Exception :cljs js/Error) e
+                                                 (update acc :failed into (map (fn [k] [k e])) chunk)))))))
+                         _ (when-not (and (set? (:deleted result)) (map? (:failed result))
+                                          (= (set (clojure.core/keys physical->logical))
+                                             (into (:deleted result) (clojure.core/keys (:failed result))))
+                                          (not-any? #(contains? (:failed result) %) (:deleted result)))
+                             (throw (ex-info "Backing batch deletion result is incomplete or malformed."
+                                             {:type :konserve/batch-delete-invalid-result})))]
+                     {:deleted (into #{} (map physical->logical) (:deleted result))
+                      :failed (into {} (map (fn [[k e]] [(physical->logical k) e])) (:failed result))})))))
+
+  protocols/PKeyPage
+  (-supports-key-pages? [_] (satisfies? layout/PKeyPageBackingStore backing))
+  (-key-page [this cursor opts]
+    (with-backing-io [opts backing]
+      (async+sync (:sync? opts) *default-sync-translation*
+                  (go-try-
+                   (let [env (merge opts {:operation :read-meta :default-serializer default-serializer
+                                          :version version :compressor compressor :encryptor encryptor
+                                          :config config :buffer-size buffer-size
+                                          :msg {:type :read-key-page-error}})
+                         page (<?- (layout/-key-page-blobs backing cursor env))
+                         _ (when (or (not (map? page)) (not (sequential? (:keys page)))
+                                     (> (count (:keys page)) (:limit opts 1000))
+                                     (and (:cursor page) (= cursor (:cursor page))))
+                             (throw (ex-info "Backing metadata page is malformed or stalled."
+                                             {:type :konserve/key-page-invalid-result})))]
+                     {:keys (vec (<?- (list-key-metadata this serializers read-handlers write-handlers env (:keys page))))
+                      :cursor (:cursor page)})))))
 
   PConditionalWrite
   (-conditional-write-domain [_]
