@@ -644,10 +644,27 @@
                      ;; key's WHOLE value. Caching only the path would make a
                      ;; later read of the key take that path as the whole value.
                      ;; Stores read a key's whole blob for a path anyway.
+                     ;;
+                     ;; A nested path asks the frontend whether it holds the key
+                     ;; and then for the path, not for the whole key: a frontend
+                     ;; that is itself a tiered store would otherwise start its
+                     ;; own fill of the whole key for a path that may not exist.
                      (let [k (first key-vec)
-                           cached (<?- (-get-in frontend-store [k] ::missing opts))]
-                       (if (not= cached ::missing)
-                         (clojure.core/get-in cached (rest key-vec) not-found)  ;; Cache hit
+                           cached (if (next key-vec)
+                                    (if (<?- (-exists? frontend-store k opts))
+                                      (let [r (<?- (-get-in frontend-store key-vec ::missing opts))]
+                                        (cond
+                                          (not= r ::missing) r
+                                          ;; held, the path is not in its value
+                                          (<?- (-exists? frontend-store k opts)) ::path-missing
+                                          ;; evicted meanwhile
+                                          :else ::missing))
+                                      ::missing)
+                                    (<?- (-get-in frontend-store [k] ::missing opts)))]
+                       (cond
+                         (= cached ::path-missing) not-found  ;; Cache hit
+                         (not= cached ::missing) cached       ;; Cache hit
+                         :else
                          (let [observed-generation @cache-generation
                                value (<?- (-get-in backend-store [k] ::missing opts))
                                result (if (= value ::missing)

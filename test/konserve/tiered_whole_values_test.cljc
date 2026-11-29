@@ -98,3 +98,23 @@
       (k/assoc-in store [:fresh :a] 1 sync-opts)
       (is (= {:a 1} (cached frontend :fresh)))
       (is (= {:a 1} (k/get store :fresh nil sync-opts))))))
+
+(deftest a-missing-path-starts-no-fill-in-a-tiered-frontend
+  (testing "the frontend is itself a tiered store (here with local writes,
+            :frontend-only). A read of a path that resolves nowhere asks it for
+            the path, so it fills nothing either; asking it for the whole key
+            started its own fill, which could land over a local write"
+    (let [inner-front (new-mem-store (atom {}) sync-opts)
+          inner-back (new-mem-store (atom {}) sync-opts)
+          inner (tiered/connect-tiered-store inner-front inner-back
+                                             :write-policy :frontend-only
+                                             :opts sync-opts)
+          outer-back (new-mem-store (atom {}) sync-opts)
+          outer (tiered/connect-tiered-store inner outer-back :opts sync-opts)]
+      (k/assoc inner-back :k {:old 1} sync-opts)
+      (k/assoc outer-back :k {:old 1} sync-opts)
+      (is (= :none (k/get-in outer [:k :missing] :none awaited)))
+      (is (= ::absent (cached inner-front :k)))
+      (testing "and a path that resolves is answered and cached"
+        (is (= 1 (k/get-in outer [:k :old] nil awaited)))
+        (is (= {:old 1} (cached inner-front :k)))))))
