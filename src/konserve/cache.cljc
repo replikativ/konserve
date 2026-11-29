@@ -206,13 +206,15 @@
                   (when-let [hooks (-get-write-hooks store)]
                     (when (seq @hooks)
                       (let [missing #?(:clj (Object.) :cljs (js-obj))
-                            value (if (next key-vec)
-                                    (try
-                                      (<?- (-get-in store [key] missing {:sync? (:sync? opts)}))
-                                      (catch #?(:clj Throwable :cljs :default) e
-                                        e))
-                                    val)
-                            read? (or (not (next key-vec)) (read-back-value? value missing))]
+                            [threw? value] (if (next key-vec)
+                                             (try
+                                               [false (<?- (-get-in store [key] missing {:sync? (:sync? opts)}))]
+                                               ;; anything thrown, also a non-error in ClojureScript
+                                               (catch #?(:clj Throwable :cljs :default) e
+                                                 [true e]))
+                                             [false val])
+                            read? (and (not threw?)
+                                       (or (not (next key-vec)) (read-back-value? value missing)))]
                         (if read?
                           (invoke-write-hooks! store {:api-op :assoc-in
                                                       :key key

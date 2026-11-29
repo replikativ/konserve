@@ -557,11 +557,12 @@
                (if-not (next key-vec)
                  [true val]
                  (let [missing #?(:clj (Object.) :cljs (js-obj))
-                       v (try
-                           (<?- (-get-in store [(first key-vec)] missing {:sync? (:sync? opts)}))
-                           (catch #?(:clj Throwable :cljs :default) e
-                             e))]
-                   (if (read-back-value? v missing)
+                       [threw? v] (try
+                                    [false (<?- (-get-in store [(first key-vec)] missing {:sync? (:sync? opts)}))]
+                                    ;; anything thrown, also a non-error in ClojureScript
+                                    (catch #?(:clj Throwable :cljs :default) e
+                                      [true e]))]
+                   (if (and (not threw?) (read-back-value? v missing))
                      [true v]
                      [false v]))))))
 
