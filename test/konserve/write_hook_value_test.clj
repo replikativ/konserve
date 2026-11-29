@@ -6,27 +6,54 @@
             [konserve.memory :refer [new-mem-store]]
             [konserve.protocols :as p]))
 
-(defrecord ^:private TrueStore [inner locks hooks]
-  ;; delegates to `inner`; its assoc-in answers `true`, as the protocol allows
+(defrecord ^:private OddStore [inner locks hooks assoc-result reads fail-reads?]
+  ;; delegates to `inner`; its assoc-in answers `assoc-result`, which the
+  ;; protocol allows, and it counts (or fails) whole-key reads
   p/PEDNKeyValueStore
   (-exists? [_ key opts] (p/-exists? inner key opts))
   (-get-meta [_ key opts] (p/-get-meta inner key opts))
-  (-get-in [_ key-vec not-found opts] (p/-get-in inner key-vec not-found opts))
+  (-get-in [_ key-vec not-found opts]
+    (swap! reads inc)
+    (when @fail-reads? (throw (ex-info "read failed" {})))
+    (p/-get-in inner key-vec not-found opts))
   (-update-in [_ key-vec meta-up-fn up-fn opts] (p/-update-in inner key-vec meta-up-fn up-fn opts))
   (-assoc-in [_ key-vec meta-up-fn val opts]
     (p/-assoc-in inner key-vec meta-up-fn val opts)
-    true)
+    assoc-result)
   (-dissoc [_ key opts] (p/-dissoc inner key opts))
   p/PWriteHookStore
   (-get-write-hooks [_] hooks))
 
+(defn- odd-store [assoc-result]
+  (->OddStore (new-mem-store (atom {}) {:sync? true}) (atom {}) (atom {})
+              assoc-result (atom 0) (atom false)))
+
+(def ^:private sync-opts {:sync? true})
+
 (deftest a-nested-assoc-in-reports-the-whole-value
-  (testing "the result is not [old new], so the value is read back under the
-            key's lock"
-    (let [store (->TrueStore (new-mem-store (atom {}) {:sync? true}) (atom {}) (atom {}))
+  (doseq [assoc-result [true [:ok :receipt]]]
+    (testing (str "the result " (pr-str assoc-result) " does not carry the key's
+              value, so it is read back under the key's lock")
+      (let [store (odd-store assoc-result)
+            events (atom [])]
+        (k/add-write-hook! store ::capture #(swap! events conj %))
+        (k/assoc-in store [:root] {:a 1} sync-opts)
+        (k/assoc-in store [:root :b] 2 sync-opts)
+        (is (= {:a 1} (:value (first @events))) "a top-level write reports the value written")
+        (is (= {:a 1 :b 2} (:value (second @events))) "a nested write reports the key's value")))))
+
+(deftest the-hook-value-never-fails-a-write
+  (testing "a failed read-back is logged; the committed write still succeeds"
+    (let [store (odd-store true)
           events (atom [])]
       (k/add-write-hook! store ::capture #(swap! events conj %))
-      (k/assoc-in store [:root] {:a 1} {:sync? true})
-      (k/assoc-in store [:root :b] 2 {:sync? true})
-      (is (= {:a 1} (:value (first @events))) "a top-level write reports the value written")
-      (is (= {:a 1 :b 2} (:value (second @events))) "a nested write reports the key's value"))))
+      (k/assoc-in store [:root] {:a 1} sync-opts)
+      (reset! (:fail-reads? store) true)
+      (is (= true (k/assoc-in store [:root :b] 2 sync-opts)))
+      (reset! (:fail-reads? store) false)
+      (is (= {:a 1 :b 2} (k/get store :root nil sync-opts)))))
+  (testing "without a registered hook nothing is read back"
+    (let [store (odd-store true)]
+      (k/assoc-in store [:root] {:a 1} sync-opts)
+      (k/assoc-in store [:root :b] 2 sync-opts)
+      (is (zero? @(:reads store))))))
