@@ -528,6 +528,30 @@
                                     :backend-committed? true}
                                    e)))))))
 
+(defn ^:private replay-unless-partial
+  "Replay a write-through write on the frontend, unless that would cache part
+   of a value as the whole.
+
+   Under `:read-policy :frontend-first` the frontend is a cache of the backend.
+   A nested write (`reads-or-nests?`: a path below the key, or an update, which
+   starts from the stored value) applied to a key the frontend does not hold
+   would store only the written path, or the update function's result on
+   nothing, as the key's value, and later reads would take it as the whole
+   value. Leaving the key absent sends the next read to the backend instead.
+   A key the frontend holds is the backend's value, so replaying on it is
+   correct, as is a top-level `assoc`, which writes the whole value.
+
+   Under `:read-policy :frontend-only` reads see only the frontend, so the
+   write is always replayed there. Runs under the cache lock."
+  [frontend-store read-policy key-vec reads-or-nests? replay-fn opts]
+  (async+sync (:sync? opts)
+              *default-sync-translation*
+              (go-try-
+               (when (or (not= read-policy :frontend-first)
+                         (not reads-or-nests?)
+                         (<?- (-exists? frontend-store (first key-vec) (frontend-opts opts))))
+                 (<?- (replay-fn))))))
+
 (defrecord TieredStore [frontend-store backend-store write-policy read-policy locks cache-lock cache-generation config]
   PConditionalWrite
   ;; Only `:write-through` can honour this, and only if the backend can.
@@ -601,25 +625,31 @@
                    (<?- (-get-in backend-store key-vec not-found opts))
                    (case read-policy
                      :frontend-first
-                     (let [frontend-result (<?- (-get-in frontend-store key-vec ::missing opts))]
-                       (if (not= frontend-result ::missing)
-                         frontend-result  ;; Cache hit
+                     ;; A hit means the frontend holds the KEY, whatever the
+                     ;; path finds in its value; a miss reads and caches the
+                     ;; key's WHOLE value. Caching only the path would make a
+                     ;; later read of the key take that path as the whole value.
+                     ;; Stores read a key's whole blob for a path anyway.
+                     (let [k (first key-vec)
+                           cached (<?- (-get-in frontend-store [k] ::missing opts))]
+                       (if (not= cached ::missing)
+                         (clojure.core/get-in cached (rest key-vec) not-found)  ;; Cache hit
                          (let [observed-generation @cache-generation
-                               backend-result (<?- (-get-in backend-store key-vec ::missing opts))]
-                           (when (not= backend-result ::missing)
+                               value (<?- (-get-in backend-store [k] ::missing opts))]
+                           (when (not= value ::missing)
                              (<?- (start-read-through!
                                    frontend-store cache-lock cache-generation observed-generation
-                                   #(-assoc-in frontend-store key-vec
-                                               (partial meta-update (first key-vec) :edn)
-                                               backend-result (frontend-opts opts))
+                                   #(-assoc-in frontend-store [k]
+                                               (partial meta-update k :edn)
+                                               value (frontend-opts opts))
                                    {:api-op :assoc-in
-                                    :key (first key-vec)
-                                    :key-vec key-vec
-                                    :value backend-result}
+                                    :key k
+                                    :key-vec [k]
+                                    :value value}
                                    opts)))
-                           (if (not= backend-result ::missing)
-                             backend-result
-                             not-found))))
+                           (if (= value ::missing)
+                             not-found
+                             (clojure.core/get-in value (rest key-vec) not-found)))))
 
                      :frontend-only
                      (<?- (-get-in frontend-store key-vec not-found opts)))))))
@@ -644,7 +674,10 @@
                        (try
                          (<?- (update-frontend-after-backend
                                frontend-store (first key-vec) cache-lock cache-generation
-                               #(-update-in frontend-store key-vec meta-up-fn up-fn (frontend-opts opts))
+                               #(replay-unless-partial
+                                 frontend-store read-policy key-vec true
+                                 (fn [] (-update-in frontend-store key-vec meta-up-fn up-fn (frontend-opts opts)))
+                                 opts)
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
                            (log/warn :konserve/tiered-frontend-update-failed {:key key-vec :error e})
@@ -687,7 +720,10 @@
                        (try
                          (<?- (update-frontend-after-backend
                                frontend-store (first key-vec) cache-lock cache-generation
-                               #(-assoc-in frontend-store key-vec meta-up-fn val (frontend-opts opts))
+                               #(replay-unless-partial
+                                 frontend-store read-policy key-vec (boolean (next key-vec))
+                                 (fn [] (-assoc-in frontend-store key-vec meta-up-fn val (frontend-opts opts)))
+                                 opts)
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
                            (log/warn :konserve/tiered-frontend-assoc-failed {:key key-vec :error e})
