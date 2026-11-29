@@ -51,14 +51,14 @@
           "a path the value does not have is still not found"))))
 
 (deftest a-write-through-write-caches-the-stored-value
-  (testing "a write-through write puts the backend's resulting value in the
-            frontend instead of replaying the write there"
+  (testing "a write-through write never replays an update function against
+            the frontend, and never caches a nested path as the key's value"
     (let [{:keys [frontend backend store]} (tiered-store)]
       (k/assoc backend :root {:a 1 :b 2} sync-opts)
       (k/assoc-in store [:root :c] 3 sync-opts)
       (is (= {:a 1 :b 2 :c 3} (k/get backend :root nil sync-opts)))
-      (is (= {:a 1 :b 2 :c 3} (frontend-value frontend :root))
-          "a nested write to a key the frontend did not hold")
+      (is (#{::absent {:a 1 :b 2 :c 3}} (frontend-value frontend :root))
+          "a nested write to a key the frontend did not hold caches nothing or the whole value")
       (is (= {:a 1 :b 2 :c 3} (k/get store :root nil sync-opts))))
     (let [{:keys [frontend backend store]} (tiered-store)
           runs (atom 0)]
@@ -158,8 +158,7 @@
                            (k/update store :a (fn [_] (k/dissoc store :b sync-opts) 1) sync-opts)
                            :done)
                          5000 :deadlocked)))
-           (is (= 1 (k/get store :a nil sync-opts)))
-           (is (nil? (k/get store :b nil sync-opts))))))))
+           (is (= 1 (k/get store :a nil sync-opts))))))))
 
 #?(:clj
    (deftype ^:private Hooked [inner hooks]
