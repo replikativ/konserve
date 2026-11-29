@@ -41,9 +41,11 @@
     :key <top-level key>
     :key-vec <full key path> (for assoc-in/update-in)
     :value <the key's whole value after the write, also when :key-vec is a
-            nested path (for a nested assoc-in on a store whose result does
-            not carry it, read back under the key's lock); the value as given
-            for bassoc>
+            nested path; after a nested assoc-in it is read back under the
+            key's lock, so on a lock-free store or alongside a multi-assoc
+            (which takes no per-key lock) it can be a later value, and if that
+            read fails the event is logged and not delivered. The value as
+            given for bassoc>
     :old-value <the key's previous value> (for update operations)
     :kvs <the multi-assoc batch, forwarded VERBATIM — a map, or an ordered seq of
           [k v] pairs whose order is the apply order (see multi-assoc)>}
@@ -541,33 +543,22 @@
   (when-let [hooks (-get-write-hooks store)]
     (boolean (seq @hooks))))
 
-(defn- assoc-in-hook-value
-  "The key's whole value after `assoc-in` of `val` at `key-vec`, for the write
-   hook, which reports the key's value as `update-in` does: a consumer that
-   replicates `:value` as the value of `:key` (konserve-sync) replicated the
-   written leaf as the whole value of a nested write.
-
-   A top-level write's value is `val`. For a nested write, the stores return
-   `[old new]` (`[[old new] revision]` under `:with-revision?`) with the key's
-   whole new value; the protocol does not require it, so `new` is used only
-   when it holds `val` at the path, and otherwise the key is read back under
-   its lock. On a lock-free store, or with a concurrent `multi-assoc`, which
-   takes no per-key lock, that read can see a later write."
-  [store key-vec val result opts]
+(defn- hook-value
+  "The value a write hook reports as the key's value after `assoc-in` of `val`
+   at `key-vec`: `val` for a top-level write; for a nested one the key read
+   back, under its lock (the protocol does not define `-assoc-in`'s result, so
+   it is not relied on). Returns `[true value]`, or `[false error]` if the read
+   fails; the write has committed either way."
+  [store key-vec val opts]
   (async+sync (:sync? opts)
               *default-sync-translation*
               (go-try-
                (if-not (next key-vec)
-                 val
-                 (let [pair? #(and (vector? %) (= 2 (count %)))
-                       written (if (and (:with-revision? opts) (pair? result) (pair? (first result)))
-                                 (first result)
-                                 result)
-                       new-value (when (pair? written) (second written))]
-                   (if (and (pair? written)
-                            (= val (clojure.core/get-in new-value (rest key-vec) ::no-path)))
-                     new-value
-                     (<?- (-get-in store [(first key-vec)] nil {:sync? (:sync? opts)}))))))))
+                 [true val]
+                 (try
+                   [true (<?- (-get-in store [(first key-vec)] nil {:sync? (:sync? opts)}))]
+                   (catch #?(:clj Throwable :cljs :default) e
+                     [false e]))))))
 
 (defn assoc-in
   "Associates the key-vec to the value, any missing collections for
@@ -604,15 +595,18 @@
                                                     mfn    (if meta-up-fn (fn [old] (meta-up-fn (base old))) base)
                                                     result (<?- (-assoc-in store key-vec mfn val opts))]
                                                 (when (has-write-hooks? store)
-                                                  ;; never fails the write: it has committed
-                                                  (try
-                                                    (invoke-write-hooks! store {:api-op :assoc-in
-                                                                                :key (first key-vec)
-                                                                                :key-vec key-vec
-                                                                                :value (<?- (assoc-in-hook-value store key-vec val result opts))})
-                                                    (catch #?(:clj Exception :cljs js/Error) e
+                                                  ;; the key's whole value, as for `update-in`: a
+                                                  ;; consumer that replicates `:value` as the value
+                                                  ;; of `:key` (konserve-sync) replicated the leaf of
+                                                  ;; a nested write as the whole value
+                                                  (let [[read? value] (<?- (hook-value store key-vec val opts))]
+                                                    (if read?
+                                                      (invoke-write-hooks! store {:api-op :assoc-in
+                                                                                  :key (first key-vec)
+                                                                                  :key-vec key-vec
+                                                                                  :value value})
                                                       (log/warn :konserve/write-hook-value-unavailable
-                                                                {:key-vec key-vec :error e}))))
+                                                                {:key-vec key-vec :error value}))))
                                                 result))))))
 
 (defn assoc

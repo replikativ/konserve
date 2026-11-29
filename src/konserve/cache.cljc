@@ -5,7 +5,7 @@
   (:refer-clojure :exclude [assoc-in assoc exists? dissoc get get-in
                             keys update-in update])
   (:require [konserve.protocols :refer [-get-in -assoc-in
-                                        -update-in -dissoc]]
+                                        -update-in -dissoc -get-write-hooks]]
             #?(:clj [clojure.core.cache :as cache]
                :cljs [cljs.cache :as cache])
             [konserve.core #?@(:clj (:refer [go-locked locked])) :as core]
@@ -201,12 +201,23 @@
                   (swap! cache cache/evict key)
                   (when had-key?
                     (swap! cache cache/miss key new-val))
-                  ;; the key's whole value, as konserve.core reports it: the
-                  ;; value this namespace caches for the key
-                  (invoke-write-hooks! store {:api-op :assoc-in
-                                              :key key
-                                              :key-vec key-vec
-                                              :value (if (next key-vec) new-val val)})
+                  ;; the key's whole value, read back for a nested write, as
+                  ;; konserve.core reports it
+                  (when-let [hooks (-get-write-hooks store)]
+                    (when (seq @hooks)
+                      (let [[read? value] (if (next key-vec)
+                                            (try
+                                              [true (<?- (-get-in store [key] nil {:sync? (:sync? opts)}))]
+                                              (catch #?(:clj Throwable :cljs :default) e
+                                                [false e]))
+                                            [true val])]
+                        (if read?
+                          (invoke-write-hooks! store {:api-op :assoc-in
+                                                      :key key
+                                                      :key-vec key-vec
+                                                      :value value})
+                          (log/warn :konserve/write-hook-value-unavailable
+                                    {:key-vec key-vec :error value})))))
                   (revision-result old-val new-val revision opts))))))
 
 (defn assoc
