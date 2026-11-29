@@ -960,7 +960,11 @@
    request is accounted for; partial failure throws with :deleted and :failed.
    In-process per-key locks are held across the backend call; cross-process
    coordination remains the caller's responsibility. Conditional deletes are
-   deliberately rejected."
+   deliberately rejected.
+
+   A backing serves the batch natively, or from its atomic multi-key delete,
+   which must delete every key it is given. On Jolt, a fiber killed while the
+   backing works releases the locks before that work finishes."
   ([store keys] (batch-dissoc store keys {}))
   ([store keys opts]
    (refuse-conditional-unsupported! "batch-dissoc" opts)
@@ -972,11 +976,15 @@
                                                (go-try-
                                                 (let [held (atom [])]
                                                   (try
-                                                    ;; All callers use physical-key order to avoid deadlock.
-                                                    (doseq [key (sort-by #(str (hasch/uuid %)) keys)]
-                                                      (let [lock (get-lock store key)]
-                                                        ;; taken before it counts as held: a failed
-                                                        ;; acquisition holds nothing and releases nothing
+                                                    ;; All callers use one order to avoid deadlock: the
+                                                    ;; physical key, then the logical key, since keys such
+                                                    ;; as \a and "a" share a physical key but not a lock.
+                                                    (doseq [key (sort-by (juxt #(str (hasch/uuid %)) pr-str) keys)]
+                                                      (let [lock (get-lock store key)
+                                                            acquired (volatile! false)]
+                                                        ;; counted as held once taken; until then the registry
+                                                        ;; reference is returned in a `finally`, which a killed
+                                                        ;; Jolt fiber still runs (it skips `catch`)
                                                         (try
                                                           (if (:sync? opts)
                                                             (wait lock)
@@ -987,9 +995,9 @@
                                                                 (vreset! done true)
                                                                 (finally
                                                                   (when-not @done (mutex/abandon! lock w))))))
-                                                          (catch #?(:clj Throwable :cljs :default) e
-                                                            (release-lock store key)
-                                                            (throw e)))
+                                                          (vreset! acquired true)
+                                                          (finally
+                                                            (when-not @acquired (release-lock store key))))
                                                         (swap! held conj [key lock])))
                                                     (let [{:keys [deleted failed] :as result}
                                                           (if (empty? keys) {:deleted #{} :failed {}}
