@@ -38,6 +38,13 @@ All notable, user-visible changes to konserve are documented here.
   site.
 
 ### Fixed
+- **`batch-dissoc` accepts every key a store accepts.** It ordered its
+  per-key locks by hashing each key, also on lock-free stores (LMDB), which take
+  no locks: hasch cannot hash some key types, e.g. `java.time.Instant`, so such a
+  key made the batch throw before the store saw it. A lock-free store's keys are
+  no longer hashed. On `DefaultStore`, logical keys that share a physical key
+  (`\a` and `"a"`) were deleted but the result was then rejected as incomplete;
+  the physical key's outcome is now reported for each of them.
 - **konserve's in-process locks are mutexes, not token channels.** The
   per-key store locks (`locked`, `go-locked`) and the tiered store's cache lock
   were core.async channels holding one token. On the JVM a channel accepts at
