@@ -40,8 +40,13 @@
    {:api-op :assoc-in|:assoc|:update-in|:update|:dissoc|:bassoc|:multi-assoc
     :key <top-level key>
     :key-vec <full key path> (for assoc-in/update-in)
-    :value <written value>
-    :old-value <previous value> (for update operations)
+    :value <for assoc/assoc-in, the value written at :key-vec: for a nested
+            key-vec the leaf, not the key's whole value, so a consumer that
+            follows the store replays it with assoc-in at :key-vec; for
+            update/update-in, the key's whole value after the update as the
+            store returns it (konserve's stores do), since the update function
+            cannot be replayed; for bassoc, the value as given>
+    :old-value <the key's previous value> (for update operations)
     :kvs <the multi-assoc batch, forwarded VERBATIM — a map, or an ordered seq of
           [k v] pairs whose order is the apply order (see multi-assoc)>}
 

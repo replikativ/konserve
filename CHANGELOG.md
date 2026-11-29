@@ -53,6 +53,14 @@ All notable, user-visible changes to konserve are documented here.
   as `<!!` does; one that finds the lock free proceeds. The tiered cache's
   synchronous lock take checks whether or not the lock is free, as before. The
   flag is read when konserve loads; core.async reads it when it loads.
+- **Write-hook `:value` is documented per operation.** For `assoc` and
+  `assoc-in` it is the value written at `:key-vec` (the leaf of a nested
+  write), so a consumer that follows the store replays it there with
+  `assoc-in`; for `update` and `update-in` it is the key's whole value after
+  the update, since the update function cannot be replayed. A consumer that
+  took a nested `assoc-in`'s `:value` as the key's whole value (konserve-sync
+  did) replicated the leaf as the key's value. The compliance test checks both
+  shapes for every store.
 - **A tiered store with `:read-policy :frontend-first` caches a key's whole
   value or nothing (reads, and `:write-through` writes).** A cold nested read
   (`get-in [:k :a]`) cached `{:a ...}` as the value of `:k`; a read whose path

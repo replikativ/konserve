@@ -375,25 +375,34 @@
              (is (= :update-in (:api-op (second @hook-events))))
              (is (= :hook-test (:key (second @hook-events))))
              (is (= [:hook-test :value] (:key-vec (second @hook-events))))
+             (is (= {:value 43} (:value (second @hook-events)))
+                 "an update reports the key's whole value: its function cannot be replayed")
+
+            ;; A nested assoc-in reports what it wrote at :key-vec, the leaf: a
+            ;; consumer that follows the store replays it there
+             (<!! (k/assoc-in store [:hook-test :extra] 7 opts))
+             (is (= 3 (count @hook-events)))
+             (is (= [:hook-test :extra] (:key-vec (nth @hook-events 2))))
+             (is (= 7 (:value (nth @hook-events 2))))
 
             ;; Test dissoc triggers hook
              (<!! (k/dissoc store :hook-test opts))
-             (is (= 3 (count @hook-events)))
-             (is (= :dissoc (:api-op (nth @hook-events 2))))
-             (is (= :hook-test (:key (nth @hook-events 2))))
+             (is (= 4 (count @hook-events)))
+             (is (= :dissoc (:api-op (nth @hook-events 3))))
+             (is (= :hook-test (:key (nth @hook-events 3))))
 
             ;; Test bassoc triggers hook
              (<!! (k/bassoc store :hook-bin (byte-array [1 2 3]) bin-opts))
-             (is (= 4 (count @hook-events)))
-             (is (= :bassoc (:api-op (nth @hook-events 3))))
-             (is (= :hook-bin (:key (nth @hook-events 3))))
+             (is (= 5 (count @hook-events)))
+             (is (= :bassoc (:api-op (nth @hook-events 4))))
+             (is (= :hook-bin (:key (nth @hook-events 4))))
 
             ;; Test multi-assoc triggers hook (if supported)
              (when (utils/multi-key-capable? store)
                (<!! (k/multi-assoc store {:hook-m1 1 :hook-m2 2} opts))
-               (is (= 5 (count @hook-events)))
-               (is (= :multi-assoc (:api-op (nth @hook-events 4))))
-               (is (= {:hook-m1 1 :hook-m2 2} (:kvs (nth @hook-events 4))))
+               (is (= 6 (count @hook-events)))
+               (is (= :multi-assoc (:api-op (nth @hook-events 5))))
+               (is (= {:hook-m1 1 :hook-m2 2} (:kvs (nth @hook-events 5))))
               ;; Clean up multi-assoc keys
                (<!! (k/dissoc store :hook-m1 opts))
                (<!! (k/dissoc store :hook-m2 opts))
