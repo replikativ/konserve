@@ -1,0 +1,86 @@
+(ns konserve.tiered-whole-values-test
+  "A tiered store with `:read-policy :frontend-first` caches a key's whole
+   value or nothing: never a path inside the value as if it were the value."
+  (:require #?(:clj [clojure.test :refer [deftest is testing]]
+               :cljs [cljs.test :refer [deftest is testing]])
+            [konserve.core :as k]
+            [konserve.memory :refer [new-mem-store]]
+            [konserve.tiered :as tiered]))
+
+(def ^:private sync-opts {:sync? true})
+
+(def ^:private awaited (assoc sync-opts :await-read-through? true))
+
+(defn- tiered-store
+  [& {:keys [write-policy read-policy]
+      :or {write-policy :write-through read-policy :frontend-first}}]
+  (let [frontend (new-mem-store (atom {}) sync-opts)
+        backend (new-mem-store (atom {}) sync-opts)]
+    {:frontend frontend
+     :backend backend
+     :store (tiered/connect-tiered-store frontend backend
+                                         :write-policy write-policy
+                                         :read-policy read-policy
+                                         :opts sync-opts)}))
+
+(defn- cached [frontend key]
+  (k/get frontend key ::absent sync-opts))
+
+(deftest a-nested-read-caches-the-whole-value
+  (testing "a cold read of a path inside a key caches the key's whole value;
+            caching the path made a later read of the key return only it"
+    (let [{:keys [frontend backend store]} (tiered-store)]
+      (k/assoc backend :root {:a 1 :b 2} sync-opts)
+      (is (= 1 (k/get-in store [:root :a] nil awaited)))
+      (is (= {:a 1 :b 2} (cached frontend :root)))
+      (is (= {:a 1 :b 2} (k/get store :root nil sync-opts)))
+      (is (= :none (k/get-in store [:root :missing] :none sync-opts))
+          "a path the value does not have is not found")))
+  (testing "the shape datahike's GC reads: a branch head's commit id"
+    (let [{:keys [backend store]} (tiered-store)
+          head {:meta {:datahike/commit-id 42} :eavt-key :x :schema {}}]
+      (k/assoc backend :db head sync-opts)
+      (is (= 42 (k/get-in store [:db :meta :datahike/commit-id] nil awaited)))
+      (is (= head (k/get store :db nil sync-opts))))))
+
+(deftest a-path-missing-from-a-cached-value-is-a-hit
+  (testing "the frontend holds the key; a path its value lacks is answered
+            from that value, not by reading the path from the backend and
+            writing it into the cached value"
+    (let [{:keys [frontend backend store]} (tiered-store :write-policy :frontend-only)]
+      (k/assoc backend :root {:a 1 :b 2} sync-opts)
+      (k/assoc store :root {:a 99} sync-opts)
+      (is (nil? (k/get-in store [:root :b] nil awaited)))
+      (is (= {:a 99} (cached frontend :root))))))
+
+(deftest a-write-through-write-caches-no-part-of-a-value
+  (testing "a nested write to a key the frontend does not hold leaves it
+            uncached; replaying it cached the written path as the value"
+    (let [{:keys [frontend backend store]} (tiered-store)]
+      (k/assoc backend :root {:a 1 :b 2} sync-opts)
+      (k/assoc-in store [:root :c] 3 sync-opts)
+      (is (= {:a 1 :b 2 :c 3} (k/get backend :root nil sync-opts)))
+      (is (= ::absent (cached frontend :root)))
+      (is (= {:a 1 :b 2 :c 3} (k/get store :root nil sync-opts)))))
+  (testing "an update of a key the frontend does not hold leaves it uncached;
+            replaying it ran the function on nothing"
+    (let [{:keys [frontend backend store]} (tiered-store)]
+      (k/assoc backend :n 10 sync-opts)
+      (k/update store :n #(inc (or % 0)) sync-opts)
+      (is (= 11 (k/get backend :n nil sync-opts)))
+      (is (= ::absent (cached frontend :n)))
+      (is (= 11 (k/get store :n nil sync-opts)))))
+  (testing "a key the frontend holds is replayed onto, as before"
+    (let [{:keys [frontend store]} (tiered-store)]
+      (k/assoc store :root {:a 1 :b 2} sync-opts)
+      (k/assoc-in store [:root :c] 3 sync-opts)
+      (k/update-in store [:root :a] inc sync-opts)
+      (is (= {:a 2 :b 2 :c 3} (cached frontend :root)))
+      (k/assoc store :top 1 sync-opts)
+      (is (= 1 (cached frontend :top)) "a top-level assoc writes the whole value")))
+  (testing "with :read-policy :frontend-only reads see only the frontend, so
+            the write is replayed there whatever it holds"
+    (let [{:keys [frontend store]} (tiered-store :read-policy :frontend-only)]
+      (k/assoc-in store [:fresh :a] 1 sync-opts)
+      (is (= {:a 1} (cached frontend :fresh)))
+      (is (= {:a 1} (k/get store :fresh nil sync-opts))))))
