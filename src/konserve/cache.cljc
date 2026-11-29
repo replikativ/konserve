@@ -201,10 +201,12 @@
                   (swap! cache cache/evict key)
                   (when had-key?
                     (swap! cache cache/miss key new-val))
+                  ;; the key's whole value, as konserve.core reports it: the
+                  ;; value this namespace caches for the key
                   (invoke-write-hooks! store {:api-op :assoc-in
                                               :key key
                                               :key-vec key-vec
-                                              :value val})
+                                              :value (if (next key-vec) new-val val)})
                   (revision-result old-val new-val revision opts))))))
 
 (defn assoc

@@ -58,8 +58,10 @@ All notable, user-visible changes to konserve are documented here.
   key's whole value after the write. A consumer that replicates `:value` as the
   value of `:key`, as konserve-sync does, published `(assoc-in store [:k :a] 1)`
   as `:k → 1` to its subscribers. `:value` is now the key's value after the
-  write for every EDN write, taken from the store's `[old new]` result or, for a
-  store that returns something else, read back under the key's lock.
+  write for `assoc-in` through `konserve.core` and `konserve.cache`, taken
+  from the store's `[old new]` result when that holds the written value, and
+  otherwise read back under the key's lock (only when a hook is registered; a
+  failed read is logged and never fails the committed write).
 - **A tiered store with `:read-policy :frontend-first` caches a key's whole
   value or nothing (reads, and `:write-through` writes).** A cold nested read
   (`get-in [:k :a]`) cached `{:a ...}` as the value of `:k`; a read whose path
