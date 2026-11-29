@@ -24,17 +24,17 @@
 
 (deftest a-failed-read-back-is-never-a-hook-value
   (async done
-    (go
-      (doseq [[how v] [[:throw "a string"] [:throw false] [:deliver #js {:not "a value"}]]]
-        (let [store (->OddReadStore (new-mem-store (atom {}) {:sync? true}) (atom {}) (atom {}) (atom nil))
-              events (atom [])]
-          (k/add-write-hook! store ::capture #(swap! events conj %))
-          (k/assoc-in store [:root] {:a 1} {:sync? true})
-          (reset! (:fail store) [how v])
-          (if (= how :throw)
-            (k/assoc-in store [:root :b] 2 {:sync? true})
-            (<! (k/assoc-in store [:root :b] 2 {:sync? false})))
-          (reset! (:fail store) nil)
-          (is (= 1 (count @events)) (str how " " (pr-str v)))
-          (is (= {:a 1 :b 2} (k/get store :root nil {:sync? true})))))
-      (done))))
+         (go
+           (doseq [[how v] [[:throw "a string"] [:throw false] [:deliver #js {:not "a value"}]]]
+             (let [store (->OddReadStore (new-mem-store (atom {}) {:sync? true}) (atom {}) (atom {}) (atom nil))
+                   events (atom [])]
+               (k/add-write-hook! store ::capture #(swap! events conj %))
+               (k/assoc-in store [:root] {:a 1} {:sync? true})
+               (reset! (:fail store) [how v])
+               (if (= how :throw)
+                 (k/assoc-in store [:root :b] 2 {:sync? true})
+                 (<! (k/assoc-in store [:root :b] 2 {:sync? false})))
+               (reset! (:fail store) nil)
+               (is (= 1 (count @events)) (str how " " (pr-str v)))
+               (is (= {:a 1 :b 2} (k/get store :root nil {:sync? true})))))
+           (done))))
