@@ -298,30 +298,41 @@
        (mutex/acquire-sync! cache-lock))))
 
 (defn ^:private evict-frontend-keys
-  "Remove `keys` from the frontend, in order."
+  "Remove `keys` from the frontend. Tries every key; a failure is rethrown
+   after the rest were attempted."
   [frontend-store keys opts]
   (async+sync (:sync? opts)
               *default-sync-translation*
               (go-try-
-               (doseq [k keys]
-                 (<?- (-dissoc frontend-store k opts)))
-               nil)))
+               (let [err (loop [ks (seq keys)
+                                err nil]
+                           (if ks
+                             (recur (next ks)
+                                    (try
+                                      (<?- (-dissoc frontend-store (first ks) opts))
+                                      err
+                                      (catch #?(:clj Exception :cljs js/Error) e
+                                        (or err e))))
+                             err))]
+                 (when err (throw err))
+                 nil))))
 
 (defn ^:private populate-frontend
   "Run a read-through cache fill unless the frontend changed since its read.
 
-   Every change to the frontend advances `cache-generation` (see
-   `mutate-frontend`), and a fill observes the generation before it reads the
-   frontend. Checked under `cache-lock`, which the changes also take, an
-   unchanged generation means no write landed since that read, so the value
-   the fill read from the backend is still current.
+   Every change to the frontend advances `cache-generation` under `cache-lock`
+   once it is done (see `mutate-frontend`), and a fill observes the generation
+   before it reads the frontend. Checked under the same lock, an unchanged
+   generation means no change landed since that read, so the value the fill
+   read from the backend is still current.
 
    Two writes advance the generation without waiting for the lock: a
    synchronous ClojureScript write-through write that finds it held, and a
    `:write-around` write. Either can land while the fill writes, and its
    eviction can run before the fill's write, so the fill checks again
-   afterwards and evicts `fill-keys` if the generation moved. Returns whether
-   the fill's value stayed in the frontend."
+   afterwards and evicts `fill-keys` if the generation moved; a fill that
+   fails also evicts them. Returns whether the fill's value stayed in the
+   frontend."
   [frontend-store cache-lock cache-generation observed-generation populate-fn fill-keys opts]
   ;; The lock is taken before the `try`: a failed acquisition holds nothing
   ;; and must release nothing.
@@ -330,7 +341,11 @@
       (take-cache-lock-sync! cache-lock)
       (try
         (when (= observed-generation @cache-generation)
-          (populate-fn)
+          (try
+            (populate-fn)
+            (catch #?(:clj Exception :cljs js/Error) e
+              (evict-frontend-keys frontend-store fill-keys (frontend-opts opts))
+              (throw e)))
           (or (= observed-generation @cache-generation)
               (do (evict-frontend-keys frontend-store fill-keys (frontend-opts opts))
                   false)))
@@ -348,7 +363,14 @@
            (when-not @done (mutex/abandon! cache-lock wait)))))
      (try
        (when (= observed-generation @cache-generation)
-         (<?- (populate-fn))
+         (let [failure (try
+                         (<?- (populate-fn))
+                         nil
+                         (catch #?(:clj Exception :cljs js/Error) e
+                           e))]
+           (when failure
+             (<?- (evict-frontend-keys frontend-store fill-keys (frontend-opts opts)))
+             (throw failure)))
          (or (= observed-generation @cache-generation)
              (do (<?- (evict-frontend-keys frontend-store fill-keys (frontend-opts opts)))
                  false)))
@@ -356,10 +378,13 @@
          (mutex/release! cache-lock))))))
 
 (defn ^:private mutate-frontend
-  "Run `mutate-fn`, a change to the frontend, under the cache lock, after
-   advancing the cache generation, so that no fill that read before it can
-   write its older value over it (see `populate-frontend`). Returns what
-   `mutate-fn` returns.
+  "Run `mutate-fn`, a change to the frontend, under the cache lock, and
+   advance the cache generation once it is done (whether or not it succeeded),
+   so that no fill that observed the generation before it can write its older
+   value over it (see `populate-frontend`). Returns what `mutate-fn` returns.
+
+   Never runs caller code: an update function runs before, outside the lock
+   (see `write-whole-value`). The lock is store-wide and not reentrant.
 
    ClojureScript cannot wait for the lock synchronously; there a synchronous
    call that finds it held runs `on-sync-contention` instead. The holder is an
@@ -371,18 +396,18 @@
     #?(:cljs
        (if (mutex/try-acquire! cache-lock)
          (try
-           (swap! cache-generation inc)
            (mutate-fn)
            (finally
+             (swap! cache-generation inc)
              (mutex/release! cache-lock)))
          (on-sync-contention))
        :default
        (do
          (take-cache-lock-sync! cache-lock)
          (try
-           (swap! cache-generation inc)
            (mutate-fn)
            (finally
+             (swap! cache-generation inc)
              (mutex/release! cache-lock)))))
     (go-try-
      (let [wait (mutex/acquire cache-lock)
@@ -395,14 +420,18 @@
          (finally
            (when-not @done (mutex/abandon! cache-lock wait)))))
      (try
-       (swap! cache-generation inc)
        (<?- (mutate-fn))
        (finally
+         (swap! cache-generation inc)
          (mutex/release! cache-lock))))))
 
 (defn ^:private update-frontend-after-backend
   "Bring the frontend in line with a backend write that has committed. `keys`
    are the blobs the write touched.
+
+   As with a fill, a write that advances the generation without the lock can
+   land while this one changes the frontend, and its eviction can run first;
+   if the generation moved meanwhile, `keys` are evicted afterwards.
 
    A synchronous ClojureScript call that finds the cache lock held cannot wait,
    and refusing would leave the frontend serving the old value after the
@@ -410,11 +439,21 @@
    it yet skips its write; one that has evicts afterwards) and evicts `keys`,
    so the next read goes to the backend."
   [frontend-store keys cache-lock cache-generation update-fn opts]
-  (mutate-frontend cache-lock cache-generation update-fn
-                   (fn []
-                     (swap! cache-generation inc)
-                     (evict-frontend-keys frontend-store keys (frontend-opts opts)))
-                   opts))
+  (let [fopts (frontend-opts opts)]
+    (mutate-frontend cache-lock cache-generation
+                     (fn []
+                       (let [g @cache-generation]
+                         (async+sync (:sync? opts)
+                                     *default-sync-translation*
+                                     (go-try-
+                                      (let [result (<?- (update-fn))]
+                                        (when-not (= g @cache-generation)
+                                          (<?- (evict-frontend-keys frontend-store keys fopts)))
+                                        result)))))
+                     (fn []
+                       (swap! cache-generation inc)
+                       (evict-frontend-keys frontend-store keys fopts))
+                     opts)))
 
 (defn ^:private write-frontend
   "A write whose target is the frontend itself (`:write-behind`,
@@ -446,17 +485,18 @@
                        opts))
                  (catch #?(:clj Exception :cljs js/Error) e
                    (throw (ex-info "The backend write committed, but the tiered frontend could not be invalidated."
-                                   {:type               :konserve/tiered-cache-invalidation-failed
-                                    :keys               keys
-                                    :backend-committed? true}
+                                   (cond-> {:type               :konserve/tiered-cache-invalidation-failed
+                                            :keys               keys
+                                            :backend-committed? true}
+                                     (= 1 (count keys)) (clojure.core/assoc :key (first keys)))
                                    e)))))))
 
 (defn ^:private invalidate-frontend-later!
   "Evict `keys` from the frontend without waiting for it: `:write-around` does
-   not wait for the frontend. The generation advances at once, so a fill that
-   has not checked it yet skips its write; the eviction waits for the cache
-   lock, so it lands after a fill that holds it. Returns the `go` channel,
-   which callers discard.
+   not wait for the frontend. The generation advances at once, without the
+   lock, so a fill that has not checked it yet skips its write and one that
+   has evicts afterwards; the eviction itself waits for the cache lock.
+   Returns the `go` channel, which callers discard.
 
    A TOP-LEVEL fn rather than a `go` inlined in the record's method bodies: an inner `go`
    macroexpands into a complete state machine, and the enclosing `go-try-` then runs
@@ -474,37 +514,77 @@
             (log/warn :konserve/tiered-frontend-invalidation-failed {:keys keys :error e}))))))
 
 (defn ^:private frontend-after-write-through
-  "Write to the frontend what a write-through write of `key-vec` stored. The
-   backend returns `[old new]` with the key's whole new value, and that value
-   goes to the frontend. Replaying the write against the frontend instead
-   would run an update function a second time, against the frontend's value,
-   and a nested path applied to a key the frontend does not hold would cache
-   that path alone as the key's value. Any other result evicts the key."
-  [frontend-store key-vec meta-up-fn backend-result opts]
-  (let [k (first key-vec)]
-    (if (and (vector? backend-result) (= 2 (count backend-result)))
-      (-assoc-in frontend-store [k] meta-up-fn (second backend-result) (frontend-opts opts))
-      (-dissoc frontend-store k (frontend-opts opts)))))
+  "Bring the frontend in line with a write-through write of `key-vec` that the
+   backend committed, without running the caller's update function again and
+   without caching part of a value as the whole:
 
-(defn ^:private seeded-frontend-write
-  "Run `write-fn`, a write to the frontend, after copying the key's whole value
-   from the backend into the frontend if the frontend does not hold it and the
-   write needs it: an update reads the stored value, and a nested path writes
-   inside it. Without the copy the update starts from nothing, and the nested
-   write caches that path alone as the key's value. For `:write-behind` and
-   `:frontend-only`, under the cache lock."
-  [frontend-store backend-store key-vec reads-value? write-fn opts]
+   * a top-level `assoc-in` caches the value written;
+   * a top-level `update-in` caches the backend's resulting value, the second
+     element of its `[old new]` result, or evicts the key if the result has
+     another shape;
+   * a nested `assoc-in` is replayed only if the frontend holds the key (its
+     value is then the backend's), and otherwise leaves the frontend alone;
+   * a nested `update-in` evicts the key.
+
+   Runs under the cache lock."
+  [frontend-store op key-vec meta-up-fn val backend-result opts]
   (let [k (first key-vec)
         fopts (frontend-opts opts)]
     (async+sync (:sync? opts)
                 *default-sync-translation*
                 (go-try-
-                 (when (and (or reads-value? (next key-vec))
-                            (not (<?- (-exists? frontend-store k fopts))))
-                   (let [v (<?- (-get-in backend-store [k] ::missing fopts))]
-                     (when (not= v ::missing)
-                       (<?- (-assoc-in frontend-store [k] (partial meta-update k :edn) v fopts)))))
-                 (<?- (write-fn))))))
+                 (cond
+                   (and (= op :assoc-in) (not (next key-vec)))
+                   (<?- (-assoc-in frontend-store [k] meta-up-fn val fopts))
+
+                   (= op :assoc-in)
+                   (when (<?- (-exists? frontend-store k fopts))
+                     (<?- (-assoc-in frontend-store key-vec meta-up-fn val fopts)))
+
+                   (and (not (next key-vec))
+                        (vector? backend-result)
+                        (= 2 (count backend-result)))
+                   (<?- (-assoc-in frontend-store [k] meta-up-fn (second backend-result) fopts))
+
+                   :else
+                   (<?- (-dissoc frontend-store k fopts)))))))
+
+(defn ^:private visible-value
+  "`k`'s whole value as a read of this store would see it, without filling the
+   frontend: the frontend's, or under `:frontend-first` the backend's when the
+   frontend does not hold it. `::missing` when neither does."
+  [{:keys [frontend-store backend-store read-policy]} k opts]
+  ;; no `:await-read-through?`: a nested tier would run its fill and its write
+  ;; hooks inside this write
+  (let [ropts (core-dissoc (frontend-opts opts) :await-read-through?)]
+    (async+sync (:sync? opts)
+                *default-sync-translation*
+                (go-try-
+                 (let [v (<?- (-get-in frontend-store [k] ::missing ropts))]
+                   (if (and (= v ::missing) (= read-policy :frontend-first))
+                     (<?- (-get-in backend-store [k] ::missing ropts))
+                     v))))))
+
+(defn ^:private write-whole-value
+  "For `:write-behind` and `:frontend-only`, whose frontend takes the write: an
+   update or a nested write of `k`. Computes the key's new whole value from the
+   value a read would see (`visible-value`; the frontend alone may hold only
+   the backend's absence) with `new-value-fn`, outside the cache lock, so a
+   caller's update function never runs under the store-wide lock, then writes
+   it to the frontend under the lock. Writers of `k` through konserve.core are
+   serialized by its per-key lock. Returns `[old new]`, whole values, `old` nil
+   when the key had none."
+  [{:keys [frontend-store cache-lock cache-generation] :as store} k meta-up-fn new-value-fn opts]
+  (async+sync (:sync? opts)
+              *default-sync-translation*
+              (go-try-
+               (let [old (<?- (visible-value store k opts))
+                     old (when (not= old ::missing) old)
+                     new (new-value-fn old)]
+                 (<?- (write-frontend cache-lock cache-generation
+                                      #(-assoc-in frontend-store [k] meta-up-fn new (frontend-opts opts))
+                                      opts))
+                 [old new]))))
 
 (defn- complete-read-through
   "Populate one frontend read and run its write hook.
@@ -614,17 +694,19 @@
                    (<?- (-get-in backend-store key-vec not-found opts))
                    (case read-policy
                      :frontend-first
-                     (let [;; observed BEFORE the frontend read: a write that
+                     (let [k (first key-vec)
+                           ;; observed BEFORE the frontend read: a write that
                            ;; lands after this miss then stops the fill
                            observed-generation @cache-generation
-                           frontend-result (<?- (-get-in frontend-store key-vec ::missing opts))]
-                       (if (not= frontend-result ::missing)
-                         frontend-result  ;; Cache hit
-                         (let [k (first key-vec)
-                               ;; The key's WHOLE value, even for a nested path:
-                               ;; the fill caches the key, and a later read of the
-                               ;; key takes what it finds as the whole value.
-                               ;; Backends read the whole blob for a path anyway.
+                           ;; The key's WHOLE value, even for a nested path: a
+                           ;; hit means the frontend holds the key, whatever the
+                           ;; path finds in it. Stores read the whole blob for a
+                           ;; path anyway.
+                           cached (<?- (-get-in frontend-store [k] ::missing opts))]
+                       (if (not= cached ::missing)
+                         (clojure.core/get-in cached (rest key-vec) not-found)  ;; Cache hit
+                         (let [;; and the fill caches the whole value: a later
+                               ;; read of the key takes what it finds as the whole
                                value (<?- (-get-in backend-store [k] ::missing opts))
                                backend-result (if (= value ::missing)
                                                 ::missing
@@ -648,7 +730,7 @@
                      :frontend-only
                      (<?- (-get-in frontend-store key-vec not-found opts)))))))
 
-  (-update-in [_this key-vec meta-up-fn up-fn opts]
+  (-update-in [this key-vec meta-up-fn up-fn opts]
     (log/trace :konserve/tiered-update-in {:key-vec key-vec})
     (check-receipt-policy! write-policy opts)
     (async+sync (:sync? opts)
@@ -668,7 +750,7 @@
                        (try
                          (<?- (update-frontend-after-backend
                                frontend-store [(first key-vec)] cache-lock cache-generation
-                               #(frontend-after-write-through frontend-store key-vec meta-up-fn backend-result opts)
+                               #(frontend-after-write-through frontend-store :update-in key-vec meta-up-fn nil backend-result opts)
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
                            (log/warn :konserve/tiered-frontend-update-failed {:key key-vec :error e})
@@ -677,17 +759,17 @@
 
                    :write-behind
                    ;; Write to frontend first, then backend asynchronously (standard write-behind)
-                   (let [frontend-result (<?- (write-frontend
-                                               cache-lock cache-generation
-                                               #(seeded-frontend-write
-                                                 frontend-store backend-store key-vec true
-                                                 (fn [] (-update-in frontend-store key-vec meta-up-fn up-fn (frontend-opts opts)))
-                                                 opts)
-                                               opts))]
+                   ;; the update function runs once, outside the cache lock;
+                   ;; the backend receives the resulting whole value
+                   (let [[k & rkey] key-vec
+                         result (<?- (write-whole-value
+                                      this k meta-up-fn
+                                      (fn [old] (if rkey (clojure.core/update-in old rkey up-fn) (up-fn old)))
+                                      opts))]
                      (start-write-behind!
                       :update-in {:key key-vec} (receipt opts)
-                      #(-update-in backend-store key-vec meta-up-fn up-fn (write-behind-opts opts)))
-                     frontend-result)
+                      #(-assoc-in backend-store [k] meta-up-fn (second result) (write-behind-opts opts)))
+                     result)
 
                    :write-around
                    ;; Write only to backend, invalidate frontend
@@ -697,15 +779,13 @@
 
                    :frontend-only
                    ;; Cache mode: write to the frontend only; never touch the backend.
-                   (<?- (write-frontend
-                         cache-lock cache-generation
-                         #(seeded-frontend-write
-                           frontend-store backend-store key-vec true
-                           (fn [] (-update-in frontend-store key-vec meta-up-fn up-fn (frontend-opts opts)))
-                           opts)
-                         opts))))))
+                   (let [[k & rkey] key-vec]
+                     (<?- (write-whole-value
+                           this k meta-up-fn
+                           (fn [old] (if rkey (clojure.core/update-in old rkey up-fn) (up-fn old)))
+                           opts)))))))
 
-  (-assoc-in [_this key-vec meta-up-fn val opts]
+  (-assoc-in [this key-vec meta-up-fn val opts]
     (log/trace :konserve/tiered-assoc-in {:key-vec key-vec})
     (check-receipt-policy! write-policy opts)
     (async+sync (:sync? opts)
@@ -723,7 +803,7 @@
                        (try
                          (<?- (update-frontend-after-backend
                                frontend-store [(first key-vec)] cache-lock cache-generation
-                               #(frontend-after-write-through frontend-store key-vec meta-up-fn backend-result opts)
+                               #(frontend-after-write-through frontend-store :assoc-in key-vec meta-up-fn val backend-result opts)
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
                            (log/warn :konserve/tiered-frontend-assoc-failed {:key key-vec :error e})
@@ -732,17 +812,26 @@
 
                    :write-behind
                    ;; Write to frontend first, then backend asynchronously (standard write-behind)
-                   (let [frontend-result (<?- (write-frontend
-                                               cache-lock cache-generation
-                                               #(seeded-frontend-write
-                                                 frontend-store backend-store key-vec false
-                                                 (fn [] (-assoc-in frontend-store key-vec meta-up-fn val (frontend-opts opts)))
-                                                 opts)
-                                               opts))]
-                     (start-write-behind!
-                      :assoc-in {:key key-vec} (receipt opts)
-                      #(-assoc-in backend-store key-vec meta-up-fn val (write-behind-opts opts)))
-                     frontend-result)
+                   (let [[k & rkey] key-vec]
+                     (if rkey
+                       ;; a nested write builds on the key's whole value, so
+                       ;; the frontend never holds the path alone
+                       (let [result (<?- (write-whole-value
+                                          this k meta-up-fn
+                                          (fn [old] (clojure.core/assoc-in old rkey val))
+                                          opts))]
+                         (start-write-behind!
+                          :assoc-in {:key key-vec} (receipt opts)
+                          #(-assoc-in backend-store [k] meta-up-fn (second result) (write-behind-opts opts)))
+                         result)
+                       (let [frontend-result (<?- (write-frontend
+                                                   cache-lock cache-generation
+                                                   #(-assoc-in frontend-store [k] meta-up-fn val (frontend-opts opts))
+                                                   opts))]
+                         (start-write-behind!
+                          :assoc-in {:key key-vec} (receipt opts)
+                          #(-assoc-in backend-store [k] meta-up-fn val (write-behind-opts opts)))
+                         frontend-result)))
 
                    :write-around
                    (let [result (<?- (-assoc-in backend-store key-vec meta-up-fn val opts))]
@@ -750,13 +839,16 @@
                      result)
 
                    :frontend-only
-                   (<?- (write-frontend
-                         cache-lock cache-generation
-                         #(seeded-frontend-write
-                           frontend-store backend-store key-vec false
-                           (fn [] (-assoc-in frontend-store key-vec meta-up-fn val (frontend-opts opts)))
-                           opts)
-                         opts))))))
+                   (let [[k & rkey] key-vec]
+                     (if rkey
+                       (<?- (write-whole-value
+                             this k meta-up-fn
+                             (fn [old] (clojure.core/assoc-in old rkey val))
+                             opts))
+                       (<?- (write-frontend
+                             cache-lock cache-generation
+                             #(-assoc-in frontend-store [k] meta-up-fn val (frontend-opts opts))
+                             opts))))))))
 
   (-dissoc [_this key opts]
     (log/trace :konserve/tiered-dissoc {:key key})
