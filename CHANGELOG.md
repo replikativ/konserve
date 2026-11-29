@@ -38,6 +38,17 @@ All notable, user-visible changes to konserve are documented here.
   site.
 
 ### Fixed
+- **A tiered write-through `multi-assoc`, `multi-dissoc` or `dissoc` is no
+  longer undone by an older read-through fill.** `assoc-in` and `update-in`
+  already changed the frontend under the cache lock and advanced the cache
+  generation; these three did not. A fill that read a key before the write
+  could then write the old value back into the frontend (a deleted key came
+  back), and `:frontend-first` reads returned it from then on. They now commit
+  to the backend first and change the frontend under the lock. A failed
+  frontend `multi-assoc` evicts its keys instead of only logging, and a failed
+  eviction throws `:konserve/tiered-cache-invalidation-failed` with
+  `:backend-committed? true`; that error's data names the evicted keys under
+  `:keys`.
 - **`batch-dissoc` on a lock-free store (LMDB) accepts every key the store
   accepts.** It ordered its per-key locks by hashing each key, also on lock-free
   stores, which take no locks: hasch cannot hash some key types, e.g.
