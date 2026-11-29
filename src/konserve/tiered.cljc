@@ -578,13 +578,15 @@
   (async+sync (:sync? opts)
               *default-sync-translation*
               (go-try-
+               ;; not `new`: a local by that name shadows the special form
+               ;; that ClojureScript compiles the vector literal below to
                (let [old (<?- (visible-value store k opts))
                      old (when (not= old ::missing) old)
-                     new (new-value-fn old)]
+                     new-value (new-value-fn old)]
                  (<?- (write-frontend cache-lock cache-generation
-                                      #(-assoc-in frontend-store [k] meta-up-fn new (frontend-opts opts))
+                                      #(-assoc-in frontend-store [k] meta-up-fn new-value (frontend-opts opts))
                                       opts))
-                 [old new]))))
+                 [old new-value]))))
 
 (defn- complete-read-through
   "Populate one frontend read and run its write hook.
