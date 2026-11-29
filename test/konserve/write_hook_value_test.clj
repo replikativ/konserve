@@ -2,6 +2,7 @@
   "A write hook reports the key's whole value after a nested assoc-in, also
    for a store whose assoc-in does not return `[old new]`."
   (:require [clojure.test :refer [deftest is testing]]
+            [konserve.cache :as kc]
             [konserve.core :as k]
             [konserve.memory :refer [new-mem-store]]
             [konserve.protocols :as p]))
@@ -57,3 +58,12 @@
       (k/assoc-in store [:root] {:a 1} sync-opts)
       (k/assoc-in store [:root :b] 2 sync-opts)
       (is (zero? @(:reads store))))))
+
+(deftest konserve-cache-reports-the-whole-value
+  (testing "konserve.cache's assoc-in reports the key's value, the value it caches"
+    (let [store (kc/ensure-cache (new-mem-store (atom {}) sync-opts))
+          events (atom [])]
+      (k/add-write-hook! store ::capture #(swap! events conj %))
+      (kc/assoc-in store [:root] {:a 1} sync-opts)
+      (kc/assoc-in store [:root :b] 2 sync-opts)
+      (is (= {:a 1 :b 2} (:value (second @events)))))))
