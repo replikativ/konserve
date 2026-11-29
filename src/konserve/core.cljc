@@ -958,7 +958,8 @@
   "Delete a native batch, without an atomic multi-key guarantee. Returns the
    deleted logical keys. Missing keys count as successfully deleted. Every
    request is accounted for; partial failure throws with :deleted and :failed.
-   In-process per-key locks are held across the backend call; cross-process
+   In-process per-key locks are held across the backend call (a lock-free
+   store takes none, and its keys are not hashed for lock order); cross-process
    coordination remains the caller's responsibility. Conditional deletes are
    deliberately rejected.
 
