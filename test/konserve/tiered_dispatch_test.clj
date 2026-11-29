@@ -137,7 +137,12 @@
         (let [written (try
                         (is (= :old (k/get store :k nil {:sync? true})))
                         (is (= 1 (await-count #(count (:waiters @lock)) 1 2000)) "the fill is queued")
-                        (future (run))
+                        (let [f (future (run))]
+                          ;; release once the write is queued behind the fill,
+                          ;; or, if it does not wait for the lock, has finished
+                          (await-count #(if (or (realized? f) (= 2 (count (:waiters @lock)))) 1 0)
+                                       1 5000)
+                          f)
                         (finally
                           (mutex/release! lock)))]
           (is (not= ::timeout (deref written 5000 ::timeout)) "the write finished"))
