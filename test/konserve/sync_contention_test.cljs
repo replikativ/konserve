@@ -110,29 +110,29 @@
             evicts the key. The older put lands afterwards, so the write
             checks the generation after its put and evicts the key"
     (async done
-      (let [inner (new-mem-store (atom {}) {:sync? true})
-            gate (async/promise-chan)
-            frontend (GatedStore. inner gate)
-            backend (new-mem-store (atom {}) {:sync? true})
-            store (tiered/connect-tiered-store frontend backend :opts {:sync? true})
-            lock (:cache-lock store)
-            meta-fn (fn [m] (or m {}))]
+           (let [inner (new-mem-store (atom {}) {:sync? true})
+                 gate (async/promise-chan)
+                 frontend (GatedStore. inner gate)
+                 backend (new-mem-store (atom {}) {:sync? true})
+                 store (tiered/connect-tiered-store frontend backend :opts {:sync? true})
+                 lock (:cache-lock store)
+                 meta-fn (fn [m] (or m {}))]
         ;; protocol calls: konserve.core's per-key lock would refuse the
         ;; synchronous write outright, but batch writes do not take it
-        (let [older (p/-assoc-in store [:k] meta-fn :older {:sync? false})]
-          (wait-until
-           #(mutex/held? lock)
-           (fn []
-             (try
-               (p/-assoc-in store [:k] meta-fn :newer {:sync? true})
-               (is (= :newer (k/get backend :k nil {:sync? true})))
-               (finally (async/put! gate true)))
-             (go
-               (<! older)
+             (let [older (p/-assoc-in store [:k] meta-fn :older {:sync? false})]
                (wait-until
-                #(not (mutex/held? lock))
+                #(mutex/held? lock)
                 (fn []
-                  (is (not= :older (k/get inner :k nil {:sync? true}))
-                      "the older value does not stay in the frontend")
-                  (is (= :newer (k/get store :k nil {:sync? true})))
-                  (done)))))))))))
+                  (try
+                    (p/-assoc-in store [:k] meta-fn :newer {:sync? true})
+                    (is (= :newer (k/get backend :k nil {:sync? true})))
+                    (finally (async/put! gate true)))
+                  (go
+                    (<! older)
+                    (wait-until
+                     #(not (mutex/held? lock))
+                     (fn []
+                       (is (not= :older (k/get inner :k nil {:sync? true}))
+                           "the older value does not stay in the frontend")
+                       (is (= :newer (k/get store :k nil {:sync? true})))
+                       (done)))))))))))

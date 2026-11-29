@@ -56,35 +56,50 @@ All notable, user-visible changes to konserve are documented here.
   synchronous lock take checks whether or not the lock is free, as before. The
   flag is read when konserve loads; core.async reads it when it loads.
 - **A tiered store caches a key's whole value, never part of it.** A cold
-  nested read (`get-in [:k :a]`) cached `{:a ...}` as the value of `:k`, and a
+  nested read (`get-in [:k :a]`) cached `{:a ...}` as the value of `:k`. A
   nested write (`assoc-in`, `update-in`) to a key the frontend did not hold
-  cached only the written path, under every write policy. Later reads of `:k`
-  took that as the whole value and lost every other field; a persistent
-  frontend kept it across restarts. Present since the tiered store was added.
-  A cold nested read now reads and caches the key's whole value. A
-  write-through write caches the value the backend stored instead of replaying
-  the write against the frontend, which also stops an `update` function from
-  running a second time against the frontend's own value (with an empty
-  frontend and backend `10`, `(update store k inc)` cached `1`). Under
-  `:write-behind` and `:frontend-only`, an update or nested write to a key the
-  frontend does not hold first copies the key's value from the backend.
+  cached only the written path under `:write-through`, `:write-behind` and
+  `:frontend-only`. Later reads of `:k` took that as the whole value and lost
+  every other field. Present since the tiered store was added; a persistent
+  frontend (IndexedDB, a file store) keeps such entries across the upgrade, so
+  clear it if nested reads or writes were used. Now:
+  * a read is a cache hit when the frontend holds the key, whatever the path
+    finds in it; on a miss it reads and caches the key's whole value;
+  * a write-through write caches the value written (top-level `assoc`), the
+    backend's resulting value (top-level `update`, from its `[old new]`
+    result), replays a nested `assoc-in` only onto a key the frontend holds,
+    and evicts on a nested `update-in`. The update function no longer runs a
+    second time against the frontend's own value (with an empty frontend and
+    backend `10`, `(update store k inc)` cached `1`);
+  * under `:write-behind` and `:frontend-only`, an update or nested write
+    computes the key's new whole value from what a read would see (the
+    frontend's value, or under `:frontend-first` the backend's) and writes that
+    to the frontend, and under `:write-behind` the same value to the backend:
+    the update function runs once, and never while the cache lock is held.
 - **A tiered store's background cache fill no longer writes back a value a
   later write replaced or deleted.** A fill reads the backend, then writes the
   frontend under the cache lock if the cache generation has not moved; only
   write-through `assoc`/`update` advanced it. A `dissoc`, `multi-dissoc`,
   `multi-assoc` or `bassoc`, any write under `:write-around`, `:write-behind`
   or `:frontend-only`, or a write between the fill's frontend miss and its
-  backend read let a fill queued before it restore the old value, which the
-  frontend then served until something evicted it. Every change to the
-  frontend now takes the cache lock and advances the generation; a fill
-  observes the generation before its frontend read and checks again after its
-  write (a synchronous ClojureScript write that cannot wait for the lock, and
-  `:write-around`, which does not wait, evict without it). Deletes now remove
-  the backend key before the frontend key instead of both at once, and a
-  failed frontend update after a batch or binary write-through write evicts
-  the keys instead of only logging. Still unfenced: `perform-sync`,
-  `sync-on-connect` and `sync-keys-to-frontend!` write the frontend without
-  the cache lock.
+  backend read let a fill restore the older value, which the frontend then
+  served until something evicted it. Now every change to the frontend takes
+  the cache lock and advances the generation when it is done, and a fill
+  observes the generation before its frontend read. Two writes advance it
+  without waiting for the lock (a synchronous ClojureScript write-through
+  write that finds the lock held, which evicts instead, and `:write-around`,
+  whose eviction runs later); a fill or frontend update that was already
+  writing checks again afterwards and evicts what it wrote, and a fill that
+  fails evicts too. Deletes remove the backend key, then the frontend key,
+  instead of both at once; a failed frontend update after a batch or binary
+  write-through write evicts the keys instead of only logging. A synchronous
+  ClojureScript write under `:write-behind` or `:frontend-only` throws
+  `:konserve/tiered-sync-cache-contention` when the cache lock is held, as
+  reads do. Not fenced: `perform-sync`, `perform-walk-sync`, `sync-on-connect`
+  and `sync-keys-to-frontend!` write the frontend without the cache lock; two
+  writes to one key that bypass konserve.core's per-key lock (a batch write
+  and another write) can reach the two tiers in different orders; and
+  `:write-behind` backend writes to one key can land out of order.
 - **A throwing write hook never reaches the writer.** Hooks run after the write
   has committed, but the catch covered `Exception` only (JVM) and `js/Error`
   only (CLJS), so an `Error` such as core.async's `AssertionError` on an
