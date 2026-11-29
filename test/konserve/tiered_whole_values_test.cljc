@@ -129,8 +129,11 @@
              frontend ((requiring-resolve 'konserve.filestore/connect-fs-store) dir :opts sync-opts)
              backend (new-mem-store (atom {}) sync-opts)
              store (tiered/connect-tiered-store frontend backend :opts sync-opts)]
-         (k/assoc store :k {:a 1 :leaf :konserve.tiered/path-missing} sync-opts)
-         (is (= {:a 1 :leaf :konserve.tiered/path-missing} (k/get frontend :k nil sync-opts)) "cached")
-         (is (= :none (k/get-in store [:k :missing] :none sync-opts)))
-         (is (= :konserve.tiered/path-missing (k/get-in store [:k :leaf] :none sync-opts))
-             "a stored keyword is a value, not cache state")))))
+         (try
+           (k/assoc store :k {:a 1 :leaf :konserve.tiered/path-missing} sync-opts)
+           (is (= {:a 1 :leaf :konserve.tiered/path-missing} (k/get frontend :k nil sync-opts)) "cached")
+           (is (= :none (k/get-in store [:k :missing] :none sync-opts)))
+           (is (= :konserve.tiered/path-missing (k/get-in store [:k :leaf] :none sync-opts))
+               "a stored keyword is a value, not cache state")
+           (finally
+             ((requiring-resolve 'konserve.filestore/delete-store) dir)))))))

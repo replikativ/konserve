@@ -61,7 +61,9 @@ All notable, user-visible changes to konserve are documented here.
   did not hold cached only the written path. Later reads of `:k` took that as
   the whole value and lost every other field. Present since the tiered store
   was added. A read is now a cache hit when the frontend holds the key,
-  whatever the path finds in its value, and a cold read of a path that
+  whatever the path finds in its value (a path the value lacks returns the
+  caller's not-found value; a file-store frontend answered `nil`), and a cold
+  read of a path that
   resolves caches the key's whole value; its frontend write hook reports `[k]`
   and that value. A frontend that is itself a tiered store therefore receives
   whole values, into its own backend too under `:write-through`: it is a cache
