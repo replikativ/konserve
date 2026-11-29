@@ -61,12 +61,14 @@ All notable, user-visible changes to konserve are documented here.
   did not hold cached only the written path. Later reads of `:k` took that as
   the whole value and lost every other field. Present since the tiered store
   was added. A read is now a cache hit when the frontend holds the key,
-  whatever the path finds in its value (a missing path returns the caller's
-  not-found value), and a cold read of a path that resolves caches the key's
-  whole value; its frontend write hook reports `[k]` and that value. A
-  write-through nested write to a key the frontend does not hold leaves it
-  uncached instead of replaying, and a top-level update caches the value the
-  backend stored (replayed on an empty frontend, it ran the function on
+  whatever the path finds in its value, and a cold read of a path that
+  resolves caches the key's whole value; its frontend write hook reports `[k]`
+  and that value. A frontend that is itself a tiered store therefore receives
+  whole values, into its own backend too under `:write-through`: it is a cache
+  of this store's backend. A write-through nested write (without a revision
+  option, which evicts as before) to a key the frontend does not hold leaves
+  it uncached instead of replaying, and a top-level update caches the value
+  the backend stored (replayed on an empty frontend, it ran the function on
   nothing: backend `10`, `(update store k (fnil inc 0))` cached `1`); a key the
   frontend holds is replayed onto as before. A persistent frontend (IndexedDB,
   a file store) keeps partial entries written before the upgrade; under
