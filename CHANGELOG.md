@@ -53,6 +53,21 @@ All notable, user-visible changes to konserve are documented here.
   as `<!!` does; one that finds the lock free proceeds. The tiered cache's
   synchronous lock take checks whether or not the lock is free, as before. The
   flag is read when konserve loads; core.async reads it when it loads.
+- **A tiered store caches a key's whole value or nothing.** Under
+  `:read-policy :frontend-first`, a cold nested read (`get-in [:k :a]`) cached
+  `{:a ...}` as the value of `:k`, and a write-through nested write
+  (`assoc-in`, `update-in`) to a key the frontend did not hold cached only the
+  written path. Later reads of `:k` took that as the whole value and lost
+  every other field; a persistent frontend (IndexedDB, a file store) keeps such
+  entries, so clear it if nested reads or writes were used. Present since the
+  tiered store was added. A read is now a cache hit when the frontend holds the
+  key, whatever the path finds in its value, and a miss caches the key's whole
+  value. A write-through nested write or update to a key the frontend does not
+  hold leaves it uncached instead of replaying (an update replayed on an empty
+  frontend ran the function on nothing: backend `10`, `(update store k inc)`
+  cached `1`); a key the frontend holds is replayed onto as before. Still
+  open: under `:write-behind` and `:frontend-only` a nested write or update to
+  a key the frontend does not hold caches the written path alone.
 - **A tiered store's cache fills no longer block core.async dispatch threads
   while they wait for the cache lock (JVM).** A `:frontend-first` read that
   misses the frontend starts a fill of the frontend that the read does not wait
