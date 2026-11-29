@@ -162,6 +162,62 @@
                (try (take-result (k/batch-dissoc store [nil] {:sync? sync?}) sync?)
                     (catch Exception e (:type (ex-data e))))))))))
 
+(deftest logical-keys-sharing-a-physical-key-are-all-accounted
+  (testing "\\a and \"a\" hash to one physical key: the backing gets it once, and
+            its outcome is reported for both logical keys instead of rejecting
+            the result as incomplete"
+    (doseq [sync? [true false]]
+      (let [requested (atom nil)
+            backing (reify layout/PBatchDeleteBackingStore
+                      (-batch-delete-blobs [_ keys env]
+                        (reset! requested (vec keys))
+                        (async+sync (:sync? env) *default-sync-translation*
+                                    (go-try- {:deleted (set keys) :failed {}}))))
+            store (defaults/map->DefaultStore {:backing backing :config {:in-place? true}
+                                               :locks (atom {})})]
+        (is (= (defaults/key->store-key \a) (defaults/key->store-key "a")) "the premise")
+        (is (= #{\a "a" :b} (take-result (k/batch-dissoc store [\a "a" :b] {:sync? sync?}) sync?)))
+        (is (= 2 (count @requested)) "one request per physical key")))))
+
+(defrecord ^:private LockFreeStore [deleted]
+  p/PLockFreeStore
+  (-lock-free? [_] true)
+  p/PWriteHookStore
+  (-get-write-hooks [_] nil)
+  (-set-write-hooks! [this _] this)
+  p/PBatchDelete
+  (-supports-batch-delete? [_] true)
+  (-batch-delete [_ keys opts]
+    (swap! deleted into keys)
+    (async+sync (:sync? opts) *default-sync-translation*
+                (go-try- {:deleted (set keys) :failed {}}))))
+
+(deftest a-lock-free-store-takes-no-locks-and-hashes-no-keys
+  (testing "a lock-free store (LMDB) takes no per-key locks, so its keys are not
+            hashed for lock order: hasch cannot hash java.time.Instant, which
+            such a store accepts as a key"
+    (doseq [sync? [true false]]
+      (let [store (->LockFreeStore (atom #{}))
+            instant (java.time.Instant/parse "2026-11-29T00:00:00Z")]
+        (is (= #{instant :b} (take-result (k/batch-dissoc store [instant :b] {:sync? sync?}) sync?)))
+        (is (= #{instant :b} @(:deleted store)))))))
+
+(deftest a-dissoc-hook-may-read-another-key-of-its-batch
+  (testing "hooks run after the batch's locks are released: a hook that reads
+            another key of the same batch waited on a lock its own batch held"
+    (doseq [sync? [true false]]
+      (let [store (fixture {})
+            seen (atom [])]
+        (doseq [key [:a :b]] (k/assoc (:delegate store) key key {:sync? true}))
+        (k/add-write-hook! store :reader
+                           (fn [{:keys [key]}]
+                             (swap! seen conj [key (k/get store (if (= key :a) :b :a) :none {:sync? true})])))
+        (is (= #{:a :b}
+               (deref (future (take-result (k/batch-dissoc store [:a :b] {:sync? sync?}) sync?))
+                      5000 :deadlocked)))
+        (is (= #{[:a :none] [:b :none]} (set @seen)) "the hook saw the other key gone")
+        (is (empty? @(:locks store)))))))
+
 (deftest default-store-derives-batches-from-atomic-multi-delete
   (testing "a backing with only atomic multi-key deletes (JDBC, Redis, RocksDB,
             DynamoDB) serves a non-atomic batch in chunks of at most 100 keys;

@@ -1211,7 +1211,9 @@
     (with-backing-io [opts backing]
       (async+sync (:sync? opts) *default-sync-translation*
                   (go-try-
-                   (let [physical->logical (into {} (map (fn [k] [(key->store-key k) k])) keys)
+                   (let [;; Logical keys can share a physical key (\a and "a" hash
+                         ;; alike); the physical key's outcome is every one of theirs.
+                         physical->logical (group-by key->store-key keys)
                          store-keys (vec (clojure.core/keys physical->logical))
                          env (assoc opts :config config)
                          result (if (satisfies? layout/PBatchDeleteBackingStore backing)
@@ -1236,8 +1238,9 @@
                                           (not-any? #(contains? (:failed result) %) (:deleted result)))
                              (throw (ex-info "Backing batch deletion result is incomplete or malformed."
                                              {:type :konserve/batch-delete-invalid-result})))]
-                     {:deleted (into #{} (map physical->logical) (:deleted result))
-                      :failed (into {} (map (fn [[k e]] [(physical->logical k) e])) (:failed result))})))))
+                     {:deleted (into #{} (mapcat physical->logical) (:deleted result))
+                      :failed (into {} (mapcat (fn [[k e]] (map (fn [l] [l e]) (physical->logical k))))
+                                    (:failed result))})))))
 
   protocols/PKeyPage
   (-supports-key-pages? [_] (satisfies? layout/PKeyPageBackingStore backing))
