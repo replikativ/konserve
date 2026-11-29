@@ -65,7 +65,9 @@ All notable, user-visible changes to konserve are documented here.
   resolves caches the key's whole value; its frontend write hook reports `[k]`
   and that value. A frontend that is itself a tiered store therefore receives
   whole values, into its own backend too under `:write-through`: it is a cache
-  of this store's backend. A write-through nested write (without a revision
+  of this store's backend. Such a frontend is asked for a nested path rather
+  than the whole key, so a read of a path that resolves nowhere starts no fill
+  in it either. A write-through nested write (without a revision
   option, which evicts as before) to a key the frontend does not hold leaves
   it uncached instead of replaying, and a top-level update caches the value
   the backend stored (replayed on an empty frontend, it ran the function on
