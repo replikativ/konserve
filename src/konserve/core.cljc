@@ -10,7 +10,7 @@
                                                       -encrypt -decrypt
                                                       -keys -multi-get -multi-assoc -multi-dissoc
                                                       -assoc-serializers -get-write-hooks -lock-free?]]
-            [konserve.utils :refer [meta-update multi-key-capable? kv-keys invoke-write-hooks! #?(:clj async+sync) *default-sync-translation*]
+            [konserve.utils :refer [meta-update multi-key-capable? kv-keys invoke-write-hooks! read-back-value? #?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             [konserve.impl.storage-layout :as storage-layout]
             [konserve.impl.defaults :as defaults]
@@ -547,18 +547,23 @@
   "The value a write hook reports as the key's value after `assoc-in` of `val`
    at `key-vec`: `val` for a top-level write; for a nested one the key read
    back, under its lock (the protocol does not define `-assoc-in`'s result, so
-   it is not relied on). Returns `[true value]`, or `[false error]` if the read
-   fails; the write has committed either way."
+   it is not relied on). Returns `[true value]`, or `[false what-was-read]` if
+   the read fails or yields no value (see `read-back-value?`); the write has
+   committed either way."
   [store key-vec val opts]
   (async+sync (:sync? opts)
               *default-sync-translation*
               (go-try-
                (if-not (next key-vec)
                  [true val]
-                 (try
-                   [true (<?- (-get-in store [(first key-vec)] nil {:sync? (:sync? opts)}))]
-                   (catch #?(:clj Throwable :cljs :default) e
-                     [false e]))))))
+                 (let [missing #?(:clj (Object.) :cljs (js-obj))
+                       v (try
+                           (<?- (-get-in store [(first key-vec)] missing {:sync? (:sync? opts)}))
+                           (catch #?(:clj Throwable :cljs :default) e
+                             e))]
+                   (if (read-back-value? v missing)
+                     [true v]
+                     [false v]))))))
 
 (defn assoc-in
   "Associates the key-vec to the value, any missing collections for

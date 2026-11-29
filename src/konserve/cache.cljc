@@ -9,7 +9,7 @@
             #?(:clj [clojure.core.cache :as cache]
                :cljs [cljs.cache :as cache])
             [konserve.core #?@(:clj (:refer [go-locked locked])) :as core]
-            [konserve.utils :refer [meta-update invoke-write-hooks! #?(:clj async+sync) *default-sync-translation*]
+            [konserve.utils :refer [meta-update invoke-write-hooks! read-back-value? #?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             [replikativ.logging :as log]
             [superv.async :refer [go-try- <?-]]
@@ -205,12 +205,14 @@
                   ;; konserve.core reports it
                   (when-let [hooks (-get-write-hooks store)]
                     (when (seq @hooks)
-                      (let [[read? value] (if (next key-vec)
-                                            (try
-                                              [true (<?- (-get-in store [key] nil {:sync? (:sync? opts)}))]
-                                              (catch #?(:clj Throwable :cljs :default) e
-                                                [false e]))
-                                            [true val])]
+                      (let [missing #?(:clj (Object.) :cljs (js-obj))
+                            value (if (next key-vec)
+                                    (try
+                                      (<?- (-get-in store [key] missing {:sync? (:sync? opts)}))
+                                      (catch #?(:clj Throwable :cljs :default) e
+                                        e))
+                                    val)
+                            read? (or (not (next key-vec)) (read-back-value? value missing))]
                         (if read?
                           (invoke-write-hooks! store {:api-op :assoc-in
                                                       :key key
