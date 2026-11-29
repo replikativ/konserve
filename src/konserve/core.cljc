@@ -1011,7 +1011,7 @@
                                                                 (when-not @acquired (release-lock store key))))
                                                             (swap! held conj [key lock])))
                                                         (let [result (if (empty? keys) {:deleted #{} :failed {}}
-                                                                       (<?- (protocols/-batch-delete store keys opts)))
+                                                                         (<?- (protocols/-batch-delete store keys opts)))
                                                               {:keys [deleted failed]} result]
                                                           (when-not (and (set? deleted) (map? failed)
                                                                          (= (set keys) (into deleted (clojure.core/keys failed)))
@@ -1028,7 +1028,7 @@
                                                   (when (seq failed)
                                                     (throw (ex-info "Native batch deletion partially failed."
                                                                     (clojure.core/assoc result :type :konserve/batch-delete-incomplete))))
-                                                  deleted))))))
+                                                  deleted)))))))
 
 (defn append
   "Append the Element to the log at the given key or create a new append log there.
