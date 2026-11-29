@@ -118,3 +118,19 @@
       (testing "and a path that resolves is answered and cached"
         (is (= 1 (k/get-in outer [:k :old] nil awaited)))
         (is (= {:old 1} (cached inner-front :k)))))))
+
+#?(:clj
+   (deftest a-missing-path-in-a-cached-value-returns-the-fallback
+     (testing "a file store answers a missing nested path with nil whatever
+               the fallback; the tiered store reads the cached key whole and
+               applies the caller's fallback itself"
+       (let [dir (str (java.nio.file.Files/createTempDirectory
+                       "tiered-whole-values" (make-array java.nio.file.attribute.FileAttribute 0)))
+             frontend ((requiring-resolve 'konserve.filestore/connect-fs-store) dir :opts sync-opts)
+             backend (new-mem-store (atom {}) sync-opts)
+             store (tiered/connect-tiered-store frontend backend :opts sync-opts)]
+         (k/assoc store :k {:a 1 :leaf :konserve.tiered/path-missing} sync-opts)
+         (is (= {:a 1 :leaf :konserve.tiered/path-missing} (k/get frontend :k nil sync-opts)) "cached")
+         (is (= :none (k/get-in store [:k :missing] :none sync-opts)))
+         (is (= :konserve.tiered/path-missing (k/get-in store [:k :leaf] :none sync-opts))
+             "a stored keyword is a value, not cache state")))))

@@ -645,25 +645,26 @@
                      ;; later read of the key take that path as the whole value.
                      ;; Stores read a key's whole blob for a path anyway.
                      ;;
-                     ;; A nested path asks the frontend whether it holds the key
-                     ;; and then for the path, not for the whole key: a frontend
-                     ;; that is itself a tiered store would otherwise start its
-                     ;; own fill of the whole key for a path that may not exist.
+                     ;; A frontend that is itself a tiered store is asked for
+                     ;; the path, not the whole key: asked for the whole key it
+                     ;; would start its own fill of it for a path that may not
+                     ;; exist. It answers with this same logic, so a held key
+                     ;; whose value lacks the path is told apart by `-exists?`.
+                     ;; Any other frontend is read for the whole key, one
+                     ;; atomic read, and the path looked up in it.
                      (let [k (first key-vec)
-                           cached (if (next key-vec)
-                                    (if (<?- (-exists? frontend-store k opts))
-                                      (let [r (<?- (-get-in frontend-store key-vec ::missing opts))]
-                                        (cond
-                                          (not= r ::missing) r
-                                          ;; held, the path is not in its value
-                                          (<?- (-exists? frontend-store k opts)) ::path-missing
-                                          ;; evicted meanwhile
-                                          :else ::missing))
-                                      ::missing)
-                                    (<?- (-get-in frontend-store [k] ::missing opts)))]
+                           [tag v] (if (and (next key-vec) (instance? TieredStore frontend-store))
+                                     (let [r (<?- (-get-in frontend-store key-vec ::missing opts))]
+                                       (cond
+                                         (not= r ::missing) [:hit r]
+                                         (<?- (-exists? frontend-store k opts)) [:hit not-found]
+                                         :else [:miss nil]))
+                                     (let [r (<?- (-get-in frontend-store [k] ::missing opts))]
+                                       (if (= r ::missing)
+                                         [:miss nil]
+                                         [:hit (clojure.core/get-in r (rest key-vec) not-found)])))]
                        (cond
-                         (= cached ::path-missing) not-found  ;; Cache hit
-                         (not= cached ::missing) cached       ;; Cache hit
+                         (= tag :hit) v  ;; Cache hit
                          :else
                          (let [observed-generation @cache-generation
                                value (<?- (-get-in backend-store [k] ::missing opts))
