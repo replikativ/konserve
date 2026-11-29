@@ -40,8 +40,9 @@
    {:api-op :assoc-in|:assoc|:update-in|:update|:dissoc|:bassoc|:multi-assoc
     :key <top-level key>
     :key-vec <full key path> (for assoc-in/update-in)
-    :value <written value>
-    :old-value <previous value> (for update operations)
+    :value <the key's whole value after the write, also when :key-vec is a
+            nested path; the bytes written for bassoc>
+    :old-value <the key's previous value> (for update operations)
     :kvs <the multi-assoc batch, forwarded VERBATIM — a map, or an ordered seq of
           [k v] pairs whose order is the apply order (see multi-assoc)>}
 
@@ -565,11 +566,26 @@
                                               store (first key-vec)
                                               (let [base   (partial meta-update (first key-vec) :edn)
                                                     mfn    (if meta-up-fn (fn [old] (meta-up-fn (base old))) base)
-                                                    result (<?- (-assoc-in store key-vec mfn val opts))]
+                                                    result (<?- (-assoc-in store key-vec mfn val opts))
+                                                    ;; The hook reports the KEY's value after the
+                                                    ;; write, as for `update-in`: a consumer that
+                                                    ;; replicates `:value` as the value of `:key`
+                                                    ;; (konserve-sync) replicated the written leaf as
+                                                    ;; the whole value of a nested write. The stores
+                                                    ;; return `[old new]` with the whole value
+                                                    ;; (`[[old new] revision]` under
+                                                    ;; `:with-revision?`); any other result is read
+                                                    ;; back, still under this key's lock.
+                                                    written (if (:with-revision? opts) (first result) result)
+                                                    value (cond
+                                                            (not (next key-vec)) val
+                                                            (and (vector? written) (= 2 (count written))) (second written)
+                                                            :else (<?- (-get-in store [(first key-vec)] nil
+                                                                                {:sync? (:sync? opts)})))]
                                                 (invoke-write-hooks! store {:api-op :assoc-in
                                                                             :key (first key-vec)
                                                                             :key-vec key-vec
-                                                                            :value val})
+                                                                            :value value})
                                                 result))))))
 
 (defn assoc
