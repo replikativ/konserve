@@ -62,14 +62,19 @@
       (is (= {:a 1 :b 2 :c 3} (k/get backend :root nil sync-opts)))
       (is (= ::absent (cached frontend :root)))
       (is (= {:a 1 :b 2 :c 3} (k/get store :root nil sync-opts)))))
-  (testing "an update of a key the frontend does not hold leaves it uncached;
-            replaying it ran the function on nothing"
+  (testing "an update of a key the frontend does not hold caches the value
+            the backend stored; replaying it ran the function on nothing. A
+            nested update of such a key leaves it uncached"
     (let [{:keys [frontend backend store]} (tiered-store)]
       (k/assoc backend :n 10 sync-opts)
       (k/update store :n #(inc (or % 0)) sync-opts)
       (is (= 11 (k/get backend :n nil sync-opts)))
-      (is (= ::absent (cached frontend :n)))
-      (is (= 11 (k/get store :n nil sync-opts)))))
+      (is (= 11 (cached frontend :n)))
+      (is (= 11 (k/get store :n nil sync-opts)))
+      (k/assoc backend :m {:a 1 :b 2} sync-opts)
+      (k/update-in store [:m :a] inc sync-opts)
+      (is (= ::absent (cached frontend :m)))
+      (is (= {:a 2 :b 2} (k/get store :m nil sync-opts)))))
   (testing "a key the frontend holds is replayed onto, as before"
     (let [{:keys [frontend store]} (tiered-store)]
       (k/assoc store :root {:a 1 :b 2} sync-opts)

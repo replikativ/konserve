@@ -537,20 +537,34 @@
    starts from the stored value) applied to a key the frontend does not hold
    would store only the written path, or the update function's result on
    nothing, as the key's value, and later reads would take it as the whole
-   value. Leaving the key absent sends the next read to the backend instead.
-   A key the frontend holds is the backend's value, so replaying on it is
-   correct, as is a top-level `assoc`, which writes the whole value.
+   value. For such a key `absent-fn` runs instead, when given: a top-level
+   update caches the value the backend stored. Otherwise the key stays
+   uncached and the next read goes to the backend. A key the frontend holds is
+   the backend's value, so replaying on it is correct, as is a top-level
+   `assoc`, which writes the whole value.
 
    Under `:read-policy :frontend-only` reads see only the frontend, so the
    write is always replayed there. Runs under the cache lock."
-  [frontend-store read-policy key-vec reads-or-nests? replay-fn opts]
+  [frontend-store read-policy key-vec reads-or-nests? replay-fn absent-fn opts]
   (async+sync (:sync? opts)
               *default-sync-translation*
               (go-try-
-               (when (or (not= read-policy :frontend-first)
-                         (not reads-or-nests?)
-                         (<?- (-exists? frontend-store (first key-vec) (frontend-opts opts))))
-                 (<?- (replay-fn))))))
+               (if (or (not= read-policy :frontend-first)
+                       (not reads-or-nests?)
+                       (<?- (-exists? frontend-store (first key-vec) (frontend-opts opts))))
+                 (<?- (replay-fn))
+                 (when absent-fn
+                   (<?- (absent-fn)))))))
+
+(defn ^:private stored-value-fn
+  "For a top-level write-through update, a fn caching the value the backend
+   stored, which the protocol returns as the second element of `[old new]`;
+   nil for any other write or result shape."
+  [frontend-store key-vec meta-up-fn backend-result opts]
+  (when (and (not (next key-vec))
+             (vector? backend-result)
+             (= 2 (count backend-result)))
+    #(-assoc-in frontend-store key-vec meta-up-fn (second backend-result) (frontend-opts opts))))
 
 (defrecord TieredStore [frontend-store backend-store write-policy read-policy locks cache-lock cache-generation config]
   PConditionalWrite
@@ -677,6 +691,7 @@
                                #(replay-unless-partial
                                  frontend-store read-policy key-vec true
                                  (fn [] (-update-in frontend-store key-vec meta-up-fn up-fn (frontend-opts opts)))
+                                 (stored-value-fn frontend-store key-vec meta-up-fn backend-result opts)
                                  opts)
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
@@ -723,6 +738,7 @@
                                #(replay-unless-partial
                                  frontend-store read-policy key-vec (boolean (next key-vec))
                                  (fn [] (-assoc-in frontend-store key-vec meta-up-fn val (frontend-opts opts)))
+                                 nil
                                  opts)
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
