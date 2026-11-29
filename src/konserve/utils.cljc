@@ -3,6 +3,17 @@
             [konserve.protocols :as protocols]
             #?(:clj [replikativ.logging :as log])))
 
+#?(:clj
+   (defmacro with-backing-io
+     "Let a blocking backing run a complete async operation on its own worker."
+     [[env backing] & body]
+     #?(:jolt `(let [run# (fn [~env] ~@body)]
+                 (if-let [submit# (when-not (:sync? ~env)
+                                    (:konserve.impl.defaults/submit-blocking ~backing))]
+                   (submit# run# ~env)
+                   (run# ~env)))
+        :clj `(do ~@body))))
+
 (defn invert-map [m]
   (->> (map (fn [[k v]] [v k]) m)
        (into {})))
@@ -142,7 +153,11 @@
         (doseq [[hook-id hook-fn] hooks]
           (try
             (hook-fn hook-event)
-            (catch #?(:clj Exception :cljs js/Error) e
+            ;; Throwable, not Exception: the write has already committed, so no
+            ;; hook failure may reach the writer, including an Error such as
+            ;; core.async's AssertionError on an overfull channel. On CLJS
+            ;; anything can be thrown, not only js/Error.
+            (catch #?(:clj Throwable :cljs :default) e
               ;; Log hook errors for debugging but don't break writes
               #?(:clj (log/warn :konserve/write-hook-error "Write hook error" {:hook-id hook-id
                                                                                :api-op (:api-op hook-event)

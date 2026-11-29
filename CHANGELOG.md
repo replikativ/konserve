@@ -32,6 +32,94 @@ All notable, user-visible changes to konserve are documented here.
   site.
 
 ### Fixed
+- **konserve's in-process locks are mutexes, not token channels.** The
+  per-key store locks (`locked`, `go-locked`) and the tiered store's cache lock
+  were core.async channels holding one token. On the JVM a channel accepts at
+  most 1024 pending takes: with 3,000 async writers on one key of a memory
+  store, 987 writes ended without a result and up to 958 ran inside the "lock"
+  at once. A take that failed, or an interrupted synchronous waiter, released a
+  token it never held. The locks are now `konserve.impl.mutex`: an atom with a
+  queue of waiters, no waiter limit, a wait that does not complete (an
+  interrupted thread; on Jolt a go block or fiber interrupted or killed while
+  parked) gives up its place or passes on a lock handed to it meanwhile, and
+  the lock is taken before the bracket that releases it. Waiters are served in
+  arrival order, synchronous and asynchronous alike, so code taking several
+  keys must take them in one consistent order. `get-lock` returns
+  such a lock instead of a channel. On Jolt, an interrupt that lands between
+  the lock's own steps is not covered.
+- **A synchronous ClojureScript operation on a key held by an asynchronous one
+  throws** (`:konserve/sync-lock-contention`). It used to run inside the
+  holder's critical section and then release the holder's lock. ClojureScript
+  cannot wait synchronously; the asynchronous API waits. A synchronous
+  single-key write-through write (`assoc`, `update` and their `-in` forms) to
+  a tiered store whose cache lock an async operation holds still succeeds and
+  evicts the key from the frontend. Batch writes are unchanged.
+- **go-checking and per-key locks:** under `clojure.core.async.go-checking`, a
+  synchronous call inside a go block that would wait for a per-key lock throws,
+  as `<!!` does; one that finds the lock free proceeds. The tiered cache's
+  synchronous lock take checks whether or not the lock is free, as before. The
+  flag is read when konserve loads; core.async reads it when it loads.
+- **Write-hook `:value` is documented per operation.** For `assoc` and
+  `assoc-in` it is the value written at `:key-vec` (the leaf of a nested
+  write), so a consumer that follows the store replays it there with
+  `assoc-in`; for `update` and `update-in` it is the key's whole value after
+  the update, since the update function cannot be replayed. A consumer that
+  took a nested `assoc-in`'s `:value` as the key's whole value (konserve-sync
+  did) replicated the leaf as the key's value. The compliance test checks both
+  shapes for every store.
+- **A tiered store with `:read-policy :frontend-first` caches a key's whole
+  value or nothing (reads, and `:write-through` writes).** A cold nested read
+  (`get-in [:k :a]`) cached `{:a ...}` as the value of `:k`; a read whose path
+  the cached value lacked wrote the backend's path into it; and a
+  write-through nested write (`assoc-in`, `update-in`) to a key the frontend
+  did not hold cached only the written path. Later reads of `:k` took that as
+  the whole value and lost every other field. Present since the tiered store
+  was added. A read is now a cache hit when the frontend holds the key,
+  whatever the path finds in its value (a path the value lacks returns the
+  caller's not-found value; a file-store frontend answered `nil`), and a cold
+  read of a path that
+  resolves caches the key's whole value; its frontend write hook reports `[k]`
+  and that value. A frontend that is itself a tiered store therefore receives
+  whole values, into its own backend too under `:write-through`: it is a cache
+  of this store's backend. Such a frontend is asked for a nested path rather
+  than the whole key, so a read of a path that resolves nowhere starts no fill
+  in it either. A write-through nested write (without a revision
+  option, which evicts as before) to a key the frontend does not hold leaves
+  it uncached instead of replaying, and a top-level update caches the value
+  the backend stored (replayed on an empty frontend, it ran the function on
+  nothing: backend `10`, `(update store k (fnil inc 0))` cached `1`); a key the
+  frontend holds is replayed onto as before. A persistent frontend (IndexedDB,
+  a file store) keeps partial entries written before the upgrade; under
+  `:write-through` or `:write-around` its entries are disposable and can be
+  cleared, but under `:write-behind` or `:frontend-only` it may hold the only
+  copy of recent writes. Still open: under `:write-behind` and
+  `:frontend-only` a nested write or update to a key the frontend does not hold
+  caches the written path alone, and a fill writes `:edn` metadata whatever
+  the backend's metadata says.
+- **A tiered store's cache fills no longer block core.async dispatch threads
+  while they wait for the cache lock (JVM).** A `:frontend-first` read that
+  misses the frontend starts a fill of the frontend that the read does not wait
+  for. For a synchronous read that fill waited for the cache lock by blocking
+  its core.async dispatch thread; while an asynchronous operation held the
+  lock, more cold reads than dispatch threads stalled the pool, including the
+  holder that would release the lock. Fills now park on the lock in either read
+  mode; the frontend write is still synchronous for a synchronous read. Under
+  `clojure.core.async.go-checking` the blocking wait threw, so a synchronous
+  read never warmed the cache; it now warms a frontend that is not itself a
+  tiered store, as it does without go-checking, and so with the same known
+  gaps: a delete, batch or binary write, or a write under another policy does
+  not advance the cache generation, so a fill queued before one can write the
+  older value back. Work in a fill that blocks by itself (a single-key fill into a
+  write-through tiered frontend, or a write hook that writes synchronously to
+  the store while the lock is held) can still hold a dispatch thread.
+  ClojureScript is unchanged: a synchronous read's fill is dropped when the
+  lock is held.
+- **A throwing write hook never reaches the writer.** Hooks run after the write
+  has committed, but the catch covered `Exception` only (JVM) and `js/Error`
+  only (CLJS), so an `Error` such as core.async's `AssertionError` on an
+  overfull channel, or a thrown non-Error value, escaped into the caller of a
+  write that had succeeded. Any throwable is now logged and the remaining
+  hooks still run.
 - **IndexedDB now honors caller encoding configuration.** Its connect helper no
   longer discards the nested encryptor/compressor configuration.
 - **Connecting to an existing IndexedDB store opens it again.** The previous

@@ -2,6 +2,7 @@
   "Tiered store implementation with frontend and backend storage layers."
   (:refer-clojure :exclude [get get-in update update-in assoc assoc-in exists? dissoc keys])
   (:require [clojure.core.async :refer [go] :as async]
+            [konserve.impl.mutex :as mutex]
             #?(:clj [konserve.nio-helpers :as nio])
             [clojure.set :as set]
             [konserve.memory :as memory]
@@ -279,18 +280,22 @@
   (or (contains? opts :expected-revision)
       (:with-revision? opts)))
 
-(defn ^:private make-cache-lock []
-  (let [lock (async/chan 1)]
-    (async/put! lock :unlocked)
-    lock))
+(defn ^:private make-cache-lock [] (mutex/mutex))
 
-(defn ^:private take-cache-lock-sync! [cache-lock]
-  #?(:clj
-     (async/<!! cache-lock)
-     :cljs
-     (or (async/poll! cache-lock)
-         (throw (ex-info "A synchronous tiered cache operation contended with an asynchronous one."
-                         {:type :konserve/tiered-sync-cache-contention})))))
+(defn ^:private take-cache-lock-sync!
+  "Take the cache lock for a synchronous operation. ClojureScript cannot block,
+   so there a lock that is taken is a contention error; nothing was acquired,
+   so nothing is released."
+  [cache-lock]
+  #?(:cljs
+     (when-not (mutex/try-acquire! cache-lock)
+       (throw (ex-info "A synchronous tiered cache operation contended with an asynchronous one."
+                       {:type :konserve/tiered-sync-cache-contention})))
+     :default
+     (do
+       ;; The check `<!!` made here, whether or not the lock was free.
+       (mutex/check-would-block!)
+       (mutex/acquire-sync! cache-lock))))
 
 (defn ^:private populate-frontend
   "Run a read-through cache fill unless a backend write completed since its read.
@@ -299,26 +304,37 @@
    post-write invalidation. Without both, a fire-and-forget fill can land after
    a newer backend write invalidated the frontend and resurrect the stale value."
   [cache-lock cache-generation observed-generation populate-fn opts]
+  ;; The lock is taken before the `try`: a failed acquisition holds nothing
+  ;; and must release nothing.
   (if (:sync? opts)
-    (try
+    (do
       (take-cache-lock-sync! cache-lock)
-      (if (= observed-generation @cache-generation)
-        (do
-          (populate-fn)
-          true)
-        false)
-      (finally
-        (async/put! cache-lock :unlocked)))
+      (try
+        (if (= observed-generation @cache-generation)
+          (do
+            (populate-fn)
+            true)
+          false)
+        (finally
+          (mutex/release! cache-lock))))
     (go-try-
+     (let [wait (mutex/acquire cache-lock)
+           done (volatile! false)]
+       ;; a wait that does not complete (a go block or fiber interrupted or
+       ;; killed while parked, as Jolt can) gives up its place; see `go-locked`
+       (try
+         (async/<! (mutex/wait-chan wait))
+         (vreset! done true)
+         (finally
+           (when-not @done (mutex/abandon! cache-lock wait)))))
      (try
-       (<?- cache-lock)
        (if (= observed-generation @cache-generation)
          (do
            (<?- (populate-fn))
            true)
          false)
        (finally
-         (async/put! cache-lock :unlocked))))))
+         (mutex/release! cache-lock))))))
 
 (defn ^:private invalidate-frontend!
   "Fire-and-forget frontend invalidation for one key. Returns the `go` channel, which every
@@ -360,44 +376,134 @@
                                              observed-generation populate-fn opts))
                  (invoke-write-hooks! frontend-store hook-event)))))
 
+(defn- detached-fill!
+  "Run a fire-and-forget read-through fill. Returns its go channel, which
+   callers discard.
+
+   The fill parks on the cache lock. It used to run `complete-read-through` in
+   the reader's mode, so on the JVM a synchronous read's fill took the lock with
+   a blocking wait inside this go block: while an asynchronous operation held
+   the lock, every cold read pinned a core.async dispatch thread, and the
+   holder needed one of them to resume and release it. A burst of cold reads
+   stalled the whole pool. `populate-fn` itself still runs in the reader's
+   mode, as `-get-in` and `-multi-get` built it.
+
+   Work in the fill that blocks by itself can still hold a dispatch thread. A
+   single-key fill into a write-through tiered frontend takes that frontend's
+   cache lock synchronously (under go-checking that take throws, after the
+   inner backend write, so the inner frontend stays cold; a batch fill bypasses
+   the inner lock). A write hook that writes synchronously to this store waits
+   for this lock, which by then may have passed to the next queued fill.
+
+   The generation check covers writes that advance the generation before the
+   fill checks it. A delete, a batch or binary write, or a write under another
+   policy does not advance it, so a fill queued before one can write the older
+   value back."
+  [frontend-store cache-lock cache-generation observed-generation
+   populate-fn hook-event opts]
+  (go
+    (try
+      ;; lock taken before the `try` that releases it, and given up if the
+      ;; wait does not complete; see `populate-frontend`
+      (let [wait (mutex/acquire cache-lock)
+            done (volatile! false)]
+        (try
+          (async/<! (mutex/wait-chan wait))
+          (vreset! done true)
+          (finally
+            (when-not @done (mutex/abandon! cache-lock wait)))))
+      (when (try
+              (when (= observed-generation @cache-generation)
+                (if (:sync? opts)
+                  (populate-fn)
+                  (<?- (populate-fn)))
+                true)
+              (finally
+                (mutex/release! cache-lock)))
+        ;; after the release, as in `complete-read-through`: a hook may write
+        ;; to this store
+        (invoke-write-hooks! frontend-store hook-event))
+      (catch #?(:clj Exception :cljs js/Error) e
+        (log/debug :konserve/tiered-frontend-populate-failed
+                   {:event hook-event :error e})))))
+
 (defn- start-read-through!
   "Await a cache fill when requested; otherwise preserve fire-and-forget reads."
   [frontend-store cache-lock cache-generation observed-generation
    populate-fn hook-event opts]
-  (let [fill #(complete-read-through frontend-store cache-lock cache-generation
-                                     observed-generation populate-fn hook-event opts)]
-    (if (:await-read-through? opts)
-      (fill)
-      (do
+  (if (:await-read-through? opts)
+    (complete-read-through frontend-store cache-lock cache-generation
+                           observed-generation populate-fn hook-event opts)
+    (do
+      (if #?(:cljs (:sync? opts) :default false)
+        ;; ClojureScript, synchronous read: the fill takes the lock only if it
+        ;; is free and is dropped otherwise (the next miss reads through
+        ;; again). A queued fill would hold the lock ahead of later synchronous
+        ;; operations, which cannot wait for it and would throw.
         (go
           (try
-            (<?- (fill))
+            (complete-read-through frontend-store cache-lock cache-generation
+                                   observed-generation populate-fn hook-event opts)
             (catch #?(:clj Exception :cljs js/Error) e
               (log/debug :konserve/tiered-frontend-populate-failed
                          {:event hook-event :error e}))))
-        ;; The caller uniformly awaits this function. Deliver an immediate
-        ;; completion in ordinary mode while the detached fill continues.
-        (async+sync (:sync? opts) *default-sync-translation* (go-try- true))))))
+        (detached-fill! frontend-store cache-lock cache-generation observed-generation
+                        populate-fn hook-event opts))
+      ;; The caller uniformly awaits this function. Deliver an immediate
+      ;; completion in ordinary mode while the detached fill continues.
+      (async+sync (:sync? opts) *default-sync-translation* (go-try- true)))))
 
 (defn ^:private update-frontend-after-backend
-  "Order a frontend mutation after all older read-through cache fills."
-  [cache-lock cache-generation update-fn opts]
+  "Order a frontend mutation after all older read-through cache fills. `key` is
+   the blob the mutation touches."
+  [frontend-store key cache-lock cache-generation update-fn opts]
+  ;; lock taken before the `try`, as in `populate-frontend`
   (if (:sync? opts)
-    (try
-      (take-cache-lock-sync! cache-lock)
-      ;; Invalidate every fill that observed the backend before this write
-      ;; committed, including fills still waiting for the lock.
-      (swap! cache-generation inc)
-      (update-fn)
-      (finally
-        (async/put! cache-lock :unlocked)))
+    #?(:cljs
+       ;; ClojureScript cannot wait for the lock synchronously, and the backend
+       ;; write has already committed, so refusing would leave the frontend
+       ;; serving the old value. The holder is an asynchronous operation parked
+       ;; on the event loop, which cannot run while this does. Advance the
+       ;; generation (a fill that has not checked it yet skips its write) and
+       ;; evict the key, so the next read goes to the backend. The mutation is
+       ;; not replayed against the frontend: an update function would run
+       ;; against the frontend's value, not the backend's. A fill that already
+       ;; passed its check can still write its older value when it resumes, as
+       ;; before this lock.
+       (if (mutex/try-acquire! cache-lock)
+         (try
+           (swap! cache-generation inc)
+           (update-fn)
+           (finally
+             (mutex/release! cache-lock)))
+         (do
+           (swap! cache-generation inc)
+           (-dissoc frontend-store key (frontend-opts opts))))
+       :default
+       (do
+         (take-cache-lock-sync! cache-lock)
+         (try
+           ;; Invalidate every fill that observed the backend before this write
+           ;; committed, including fills still waiting for the lock.
+           (swap! cache-generation inc)
+           (update-fn)
+           (finally
+             (mutex/release! cache-lock)))))
     (go-try-
+     (let [wait (mutex/acquire cache-lock)
+           done (volatile! false)]
+       ;; a wait that does not complete (a go block or fiber interrupted or
+       ;; killed while parked, as Jolt can) gives up its place; see `go-locked`
+       (try
+         (async/<! (mutex/wait-chan wait))
+         (vreset! done true)
+         (finally
+           (when-not @done (mutex/abandon! cache-lock wait)))))
      (try
-       (<?- cache-lock)
        (swap! cache-generation inc)
        (<?- (update-fn))
        (finally
-         (async/put! cache-lock :unlocked))))))
+         (mutex/release! cache-lock))))))
 
 (defn ^:private invalidate-frontend
   "Synchronously evict `key` from the frontend after the backend committed.
@@ -412,7 +518,7 @@
               (go-try-
                (try
                  (<?- (update-frontend-after-backend
-                       cache-lock cache-generation
+                       frontend-store key cache-lock cache-generation
                        #(-dissoc frontend-store key (frontend-opts opts))
                        opts))
                  (catch #?(:clj Exception :cljs js/Error) e
@@ -421,6 +527,46 @@
                                     :key                key
                                     :backend-committed? true}
                                    e)))))))
+
+(defn ^:private replay-unless-partial
+  "Replay a write-through write on the frontend, unless that would cache part
+   of a value as the whole.
+
+   Under `:read-policy :frontend-first` the frontend is a cache of the backend.
+   A nested write (`reads-or-nests?`: a path below the key, or an update, which
+   starts from the stored value) applied to a key the frontend does not hold
+   would store only the written path, or the update function's result on
+   nothing, as the key's value, and later reads would take it as the whole
+   value. For such a key `absent-fn` runs instead, when given: a top-level
+   update caches the value the backend stored. Otherwise the key stays
+   uncached and the next read goes to the backend. A key the frontend holds is
+   the backend's value, so replaying on it is correct, as is a top-level
+   `assoc`, which writes the whole value.
+
+   Under `:read-policy :frontend-only` reads see only the frontend, so the
+   write is always replayed there. Runs under the cache lock."
+  [frontend-store read-policy key-vec reads-or-nests? replay-fn absent-fn opts]
+  (async+sync (:sync? opts)
+              *default-sync-translation*
+              (go-try-
+               (if (or (not= read-policy :frontend-first)
+                       (not reads-or-nests?)
+                       (<?- (-exists? frontend-store (first key-vec) (frontend-opts opts))))
+                 (<?- (replay-fn))
+                 (when absent-fn
+                   (<?- (absent-fn)))))))
+
+(defn ^:private stored-value-fn
+  "For a top-level write-through update, a fn caching the value the backend
+   stored, which the protocol returns as the second element of `[old new]`;
+   nil for any other write or result shape."
+  [frontend-store key-vec meta-up-fn backend-result opts]
+  (when (and (not (next key-vec))
+             (vector? backend-result)
+             (= 2 (count backend-result)))
+    #(-assoc-in frontend-store key-vec meta-up-fn (second backend-result) (frontend-opts opts))))
+
+(declare ^:private tiered-store?)
 
 (defrecord TieredStore [frontend-store backend-store write-policy read-policy locks cache-lock cache-generation config]
   PConditionalWrite
@@ -495,25 +641,54 @@
                    (<?- (-get-in backend-store key-vec not-found opts))
                    (case read-policy
                      :frontend-first
-                     (let [frontend-result (<?- (-get-in frontend-store key-vec ::missing opts))]
-                       (if (not= frontend-result ::missing)
-                         frontend-result  ;; Cache hit
+                     ;; A hit means the frontend holds the KEY, whatever the
+                     ;; path finds in its value; a miss reads and caches the
+                     ;; key's WHOLE value. Caching only the path would make a
+                     ;; later read of the key take that path as the whole value.
+                     ;; Stores read a key's whole blob for a path anyway.
+                     ;;
+                     ;; A frontend that is itself a tiered store is asked for
+                     ;; the path, not the whole key: asked for the whole key it
+                     ;; would start its own fill of it for a path that may not
+                     ;; exist. It answers with this same logic, so a held key
+                     ;; whose value lacks the path is told apart by `-exists?`.
+                     ;; Any other frontend is read for the whole key, one
+                     ;; atomic read, and the path looked up in it.
+                     (let [k (first key-vec)
+                           [tag v] (if (and (next key-vec) (tiered-store? frontend-store))
+                                     (let [r (<?- (-get-in frontend-store key-vec ::missing opts))]
+                                       (cond
+                                         (not= r ::missing) [:hit r]
+                                         (<?- (-exists? frontend-store k opts)) [:hit not-found]
+                                         :else [:miss nil]))
+                                     (let [r (<?- (-get-in frontend-store [k] ::missing opts))]
+                                       (if (= r ::missing)
+                                         [:miss nil]
+                                         [:hit (clojure.core/get-in r (rest key-vec) not-found)])))]
+                       (cond
+                         (= tag :hit) v  ;; Cache hit
+                         :else
                          (let [observed-generation @cache-generation
-                               backend-result (<?- (-get-in backend-store key-vec ::missing opts))]
-                           (when (not= backend-result ::missing)
+                               value (<?- (-get-in backend-store [k] ::missing opts))
+                               result (if (= value ::missing)
+                                        ::missing
+                                        (clojure.core/get-in value (rest key-vec) ::missing))]
+                           ;; filled only when the path resolves, as before: a
+                           ;; read that finds nothing has nothing to warm
+                           (when (not= result ::missing)
                              (<?- (start-read-through!
                                    frontend-store cache-lock cache-generation observed-generation
-                                   #(-assoc-in frontend-store key-vec
-                                               (partial meta-update (first key-vec) :edn)
-                                               backend-result (frontend-opts opts))
+                                   #(-assoc-in frontend-store [k]
+                                               (partial meta-update k :edn)
+                                               value (frontend-opts opts))
                                    {:api-op :assoc-in
-                                    :key (first key-vec)
-                                    :key-vec key-vec
-                                    :value backend-result}
+                                    :key k
+                                    :key-vec [k]
+                                    :value value}
                                    opts)))
-                           (if (not= backend-result ::missing)
-                             backend-result
-                             not-found))))
+                           (if (= result ::missing)
+                             not-found
+                             result))))
 
                      :frontend-only
                      (<?- (-get-in frontend-store key-vec not-found opts)))))))
@@ -537,8 +712,12 @@
                        (<?- (invalidate-frontend frontend-store cache-lock cache-generation (first key-vec) opts))
                        (try
                          (<?- (update-frontend-after-backend
-                               cache-lock cache-generation
-                               #(-update-in frontend-store key-vec meta-up-fn up-fn (frontend-opts opts))
+                               frontend-store (first key-vec) cache-lock cache-generation
+                               #(replay-unless-partial
+                                 frontend-store read-policy key-vec true
+                                 (fn [] (-update-in frontend-store key-vec meta-up-fn up-fn (frontend-opts opts)))
+                                 (stored-value-fn frontend-store key-vec meta-up-fn backend-result opts)
+                                 opts)
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
                            (log/warn :konserve/tiered-frontend-update-failed {:key key-vec :error e})
@@ -580,8 +759,12 @@
                        (<?- (invalidate-frontend frontend-store cache-lock cache-generation (first key-vec) opts))
                        (try
                          (<?- (update-frontend-after-backend
-                               cache-lock cache-generation
-                               #(-assoc-in frontend-store key-vec meta-up-fn val (frontend-opts opts))
+                               frontend-store (first key-vec) cache-lock cache-generation
+                               #(replay-unless-partial
+                                 frontend-store read-policy key-vec (boolean (next key-vec))
+                                 (fn [] (-assoc-in frontend-store key-vec meta-up-fn val (frontend-opts opts)))
+                                 nil
+                                 opts)
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
                            (log/warn :konserve/tiered-frontend-assoc-failed {:key key-vec :error e})
@@ -783,6 +966,12 @@
 
                    :frontend-only
                    (<?- (-multi-get frontend-store keys opts)))))))
+
+(defn- tiered-store?
+  "Whether `store` is a tiered store; declared above the record, whose
+   methods use it inside `go`, where the record class does not resolve."
+  [store]
+  (instance? TieredStore store))
 
 ;; Constructor function following konserve patterns
 (defn connect-tiered-store
