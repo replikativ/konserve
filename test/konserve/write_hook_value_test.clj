@@ -1,7 +1,7 @@
 (ns konserve.write-hook-value-test
   "A write hook reports the key's whole value after a nested assoc-in, also
    for a store whose assoc-in does not return `[old new]`."
-  (:require [clojure.core.async :refer [<!!]]
+  (:require [clojure.core.async :refer [<!! go]]
             [clojure.test :refer [deftest is testing]]
             [konserve.cache :as kc]
             [konserve.core :as k]
@@ -20,8 +20,8 @@
     (p/-get-in inner key-vec not-found opts))
   (-update-in [_ key-vec meta-up-fn up-fn opts] (p/-update-in inner key-vec meta-up-fn up-fn opts))
   (-assoc-in [_ key-vec meta-up-fn val opts]
-    (p/-assoc-in inner key-vec meta-up-fn val opts)
-    assoc-result)
+    (p/-assoc-in inner key-vec meta-up-fn val (assoc opts :sync? true))
+    (if (:sync? opts) assoc-result (go assoc-result)))
   (-dissoc [_ key opts] (p/-dissoc inner key opts))
   p/PWriteHookStore
   (-get-write-hooks [_] hooks))
