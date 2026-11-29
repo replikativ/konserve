@@ -47,8 +47,8 @@ All notable, user-visible changes to konserve are documented here.
   to the backend first and change the frontend under the lock. A failed
   frontend `multi-assoc` evicts its keys instead of only logging, and a failed
   eviction throws `:konserve/tiered-cache-invalidation-failed` with
-  `:backend-committed? true`; that error's data names the evicted keys under
-  `:keys`.
+  `:backend-committed? true`, naming the keys under `:keys` (and, for one
+  key, `:key` as before).
 - **`batch-dissoc` on a lock-free store (LMDB) accepts every key the store
   accepts.** It ordered its per-key locks by hashing each key, also on lock-free
   stores, which take no locks: hasch cannot hash some key types, e.g.

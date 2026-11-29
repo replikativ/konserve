@@ -389,16 +389,16 @@
    mode, as `-get-in` and `-multi-get` built it.
 
    Work in the fill that blocks by itself can still hold a dispatch thread. A
-   single-key fill into a write-through tiered frontend takes that frontend's
-   cache lock synchronously (under go-checking that take throws, after the
-   inner backend write, so the inner frontend stays cold; a batch fill bypasses
-   the inner lock). A write hook that writes synchronously to this store waits
-   for this lock, which by then may have passed to the next queued fill.
+   fill into a write-through tiered frontend takes that frontend's cache lock
+   synchronously (under go-checking that take throws, after the inner backend
+   write, so the inner frontend stays cold). A write hook that writes
+   synchronously to this store waits for this lock, which by then may have
+   passed to the next queued fill.
 
    The generation check covers writes that advance the generation before the
-   fill checks it. A delete, a batch or binary write, or a write under another
-   policy does not advance it, so a fill queued before one can write the older
-   value back."
+   fill checks it: write-through writes and deletes. A binary write, or a write
+   under another policy, does not advance it, so a fill queued before one can
+   write the older value back."
   [frontend-store cache-lock cache-generation observed-generation
    populate-fn hook-event opts]
   (go
@@ -532,9 +532,10 @@
                        opts))
                  (catch #?(:clj Exception :cljs js/Error) e
                    (throw (ex-info "The backend write committed, but the tiered frontend could not be invalidated."
-                                   {:type               :konserve/tiered-cache-invalidation-failed
-                                    :keys               keys
-                                    :backend-committed? true}
+                                   (cond-> {:type               :konserve/tiered-cache-invalidation-failed
+                                            :keys               keys
+                                            :backend-committed? true}
+                                     (= 1 (count keys)) (clojure.core/assoc :key (first keys)))
                                    e)))))))
 
 (defn ^:private replay-unless-partial
@@ -944,10 +945,18 @@
                  (if (= write-policy :frontend-only)
                    ;; Cache mode: delete from the frontend only; never touch the backend.
                    (<?- (-multi-dissoc frontend-store keys-to-remove opts))
-                   ;; as `-dissoc`
-                   (let [backend-result (<?- (-multi-dissoc backend-store keys-to-remove opts))]
-                     (<?- (invalidate-frontend frontend-store cache-lock cache-generation
-                                               (vec keys-to-remove) opts))
+                   ;; As `-dissoc`, keeping the frontend's atomic batch: a
+                   ;; concurrent `multi-get` sees all keys deleted or none.
+                   (let [backend-result (<?- (-multi-dissoc backend-store keys-to-remove opts))
+                         ks (vec keys-to-remove)]
+                     (try
+                       (<?- (update-frontend-after-backend
+                             frontend-store ks cache-lock cache-generation
+                             #(-multi-dissoc frontend-store ks (frontend-opts opts))
+                             opts))
+                       (catch #?(:clj Exception :cljs js/Error) e
+                         (log/warn :konserve/tiered-frontend-multi-dissoc-failed {:keys ks :error e})
+                         (<?- (invalidate-frontend frontend-store cache-lock cache-generation ks opts))))
                      backend-result)))))
 
   (-multi-get [_this keys opts]
