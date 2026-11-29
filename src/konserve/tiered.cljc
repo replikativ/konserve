@@ -649,8 +649,13 @@
                        (if (not= cached ::missing)
                          (clojure.core/get-in cached (rest key-vec) not-found)  ;; Cache hit
                          (let [observed-generation @cache-generation
-                               value (<?- (-get-in backend-store [k] ::missing opts))]
-                           (when (not= value ::missing)
+                               value (<?- (-get-in backend-store [k] ::missing opts))
+                               result (if (= value ::missing)
+                                        ::missing
+                                        (clojure.core/get-in value (rest key-vec) ::missing))]
+                           ;; filled only when the path resolves, as before: a
+                           ;; read that finds nothing has nothing to warm
+                           (when (not= result ::missing)
                              (<?- (start-read-through!
                                    frontend-store cache-lock cache-generation observed-generation
                                    #(-assoc-in frontend-store [k]
@@ -661,9 +666,9 @@
                                     :key-vec [k]
                                     :value value}
                                    opts)))
-                           (if (= value ::missing)
+                           (if (= result ::missing)
                              not-found
-                             (clojure.core/get-in value (rest key-vec) not-found)))))
+                             result))))
 
                      :frontend-only
                      (<?- (-get-in frontend-store key-vec not-found opts)))))))

@@ -36,6 +36,13 @@
       (is (= {:a 1 :b 2} (k/get store :root nil sync-opts)))
       (is (= :none (k/get-in store [:root :missing] :none sync-opts))
           "a path the value does not have is not found")))
+  (testing "a cold read of a path the value does not have fills nothing: a
+            fill is a write to the frontend, and under :frontend-only writes it
+            could land over a local write"
+    (let [{:keys [frontend backend store]} (tiered-store)]
+      (k/assoc backend :root {:a 1} sync-opts)
+      (is (= :none (k/get-in store [:root :missing] :none awaited)))
+      (is (= ::absent (cached frontend :root)))))
   (testing "the shape datahike's GC reads: a branch head's commit id"
     (let [{:keys [backend store]} (tiered-store)
           head {:meta {:datahike/commit-id 42} :eavt-key :x :schema {}}]
@@ -72,7 +79,9 @@
       (is (= 11 (cached frontend :n)))
       (is (= 11 (k/get store :n nil sync-opts)))
       (k/assoc backend :m {:a 1 :b 2} sync-opts)
-      (k/update-in store [:m :a] inc sync-opts)
+      ;; `fnil`: main replayed this on the empty frontend, where plain `inc`
+      ;; throws and evicts instead of caching `{:a 1}`
+      (k/update-in store [:m :a] (fnil inc 0) sync-opts)
       (is (= ::absent (cached frontend :m)))
       (is (= {:a 2 :b 2} (k/get store :m nil sync-opts)))))
   (testing "a key the frontend holds is replayed onto, as before"
