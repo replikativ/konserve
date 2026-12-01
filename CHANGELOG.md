@@ -5,6 +5,18 @@ All notable, user-visible changes to konserve are documented here.
 ## Unreleased
 
 ### Added
+- **`:zstd` works everywhere, with no native dependency.** On the JVM,
+  compressor byte 2 now uses the pure-Java
+  [zstd-java](https://github.com/replikativ/zstd-java), a regular dependency,
+  so it no longer needs `com.github.luben/zstd-jni` and works in GraalVM native
+  images. Each frame now declares its content size and carries a checksum, and
+  is compressed and decompressed in one call instead of through a stream per
+  blob. ClojureScript reads byte-2 blobs through the npm package
+  [@replikativ/zstd](https://github.com/replikativ/zstd-js), which shadow-cljs
+  installs from konserve's `deps.cljs`. It writes byte-2 blobs as uncompressed
+  zstd frames, which every zstd decoder reads. Blobs written through zstd-jni
+  stay readable on both platforms. `zstd-compressor`'s `level` argument is
+  accepted and ignored.
 - **Paged GC sweeps and non-atomic batch deletion.** `konserve.gc/sweep!`
   reads key metadata one page at a time where a store supports it
   (`PKeyPage`; `k/key-page`), instead of materializing every key, and deletes

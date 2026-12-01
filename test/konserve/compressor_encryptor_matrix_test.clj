@@ -14,17 +14,11 @@
      EndMark was never written. Fressian never noticed: it stops reading at the
      end of a value. The CBOR serializer reads to EOF and hit the truncation --
      a compressor bug only one serializer could see, which is the argument for
-     running this matrix over more than one.
-
-  Skips zstd when zstd-jni is absent; `bin/run-unittests` supplies it on the
-  second pass."
+     running this matrix over more than one."
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.java.io :as io]
             [konserve.core :as k]
             [konserve.filestore :refer [connect-fs-store delete-store]]))
-
-(def ^:private zstd?
-  (try (Class/forName "com.github.luben.zstd.Zstd") true (catch Throwable _ false)))
 
 (def ^:private value
   {:title "matrix" :tags #{:a :b} :counts (vec (range 200))
@@ -44,7 +38,7 @@
 
 (deftest every-compressor-encryptor-combination-round-trips
   (doseq [serializer [:BoringSerializer :FressianSerializer]
-          compressor (cond-> [nil {:type :lz4}] zstd? (conj {:type :zstd}))
+          compressor [nil {:type :lz4} {:type :zstd}]
           encryptor  [nil {:type :aes :key "s3cr3t"}]]
     (let [config (cond-> {}
                    compressor (assoc :compressor compressor)
@@ -59,7 +53,7 @@
             nothing, so a compressed+encrypted blob must be smaller than an
             encrypted-only one. This also pins the order the read path has to
             mirror."
-    (when zstd?
+    (do
       (let [size (fn [config]
                    (let [dir (str (System/getProperty "java.io.tmpdir")
                                   "/konserve-order-" (Math/abs (hash config)))]

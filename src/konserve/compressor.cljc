@@ -1,6 +1,7 @@
 (ns konserve.compressor
   (:require [konserve.protocols :refer [PStoreSerializer -serialize -deserialize]]
-            [konserve.utils :refer [invert-map]])
+            [konserve.utils :refer [invert-map]]
+            #?(:cljs ["@replikativ/zstd" :as zstd]))
   #?(:clj (:import [net.jpountz.lz4 LZ4FrameOutputStream LZ4FrameInputStream])))
 
 (defrecord NullCompressor [serializer]
@@ -20,13 +21,11 @@
 (defrecord UnsupportedZstdCompressor [serializer]
   PStoreSerializer
   (-deserialize [_ _read-handlers _bytes]
-    (throw (ex-info "zstd compressor unavailable: add com.github.luben/zstd-jni to your dependencies"
-                    {:type :konserve/missing-optional-dependency
-                     :dependency 'com.github.luben/zstd-jni})))
+    (throw (ex-info "zstd compressor unavailable on this platform"
+                    {:type :konserve/unsupported-compressor :compressor :zstd})))
   (-serialize [_ _bytes _write-handlers _val]
-    (throw (ex-info "zstd compressor unavailable: add com.github.luben/zstd-jni to your dependencies"
-                    {:type :konserve/missing-optional-dependency
-                     :dependency 'com.github.luben/zstd-jni}))))
+    (throw (ex-info "zstd compressor unavailable on this platform"
+                    {:type :konserve/unsupported-compressor :compressor :zstd}))))
 
 #?(:clj
    ;; LZ4 stays the FAST compressor.
@@ -78,21 +77,66 @@
 
 #?(:clj
    (def ^:private zstd-ctor
-     ;; Resolved once, reflectively, so zstd-jni stays optional. delay rather
-     ;; than a top-level try so a classpath without it costs nothing at load.
+     ;; Resolved on first use rather than required: konserve.compressor.zstd
+     ;; is JVM code (zstd-java), and runtimes that read :clj branches without
+     ;; Java classes (Jolt) must still load this namespace. There, byte 2
+     ;; throws a typed error when used.
      (delay
        (try (requiring-resolve 'konserve.compressor.zstd/zstd-compressor)
             (catch Throwable _ nil)))))
 
+#?(:cljs
+   (defn- stored-zstd-frame
+     "A standard zstd frame holding `data` uncompressed: raw blocks of at most
+     128 KiB, the content size and an XXH64 checksum. @replikativ/zstd only
+     decompresses, so ClojureScript writes byte-2 blobs this way. They stay
+     byte 2 -- the header remains true -- and every zstd decoder reads them."
+     [^js data]
+     (let [n (.-length data)
+           ;; single-segment frame: the content size replaces the window size
+           [fcf fcs-len] (cond (< n 256) [0 1] (< n 65792) [1 2] :else [2 4])
+           head (+ 5 fcs-len)
+           blocks (max 1 (js/Math.ceil (/ n 131072)))
+           out (js/Uint8Array. (+ head (* 3 blocks) n 4))
+           dv (js/DataView. (.-buffer out))]
+       (.setUint32 dv 0 0xFD2FB528 true)
+       ;; frame header descriptor: content size flag, single segment, checksum
+       (aset out 4 (bit-or (bit-shift-left fcf 6) 0x20 0x04))
+       (case fcf
+         0 (aset out 5 n)
+         1 (.setUint16 dv 5 (- n 256) true)
+         2 (.setUint32 dv 5 n true))
+       (loop [i 0 p head]
+         (let [len (min 131072 (- n i))
+               last? (>= (+ i len) n)
+               ;; block header: last flag, type 0 (raw), size
+               h (bit-or (if last? 1 0) (bit-shift-left len 3))]
+           (aset out p (bit-and h 255))
+           (aset out (+ p 1) (bit-and (unsigned-bit-shift-right h 8) 255))
+           (aset out (+ p 2) (unsigned-bit-shift-right h 16))
+           (.set out (.subarray data i (+ i len)) (+ p 3))
+           (if last?
+             (.setUint32 dv (+ p 3 len) (zstd/xxh64lo data 0 n) true)
+             (recur (+ i len) (+ p 3 len)))))
+       out)))
+
+#?(:cljs
+   (defrecord ZstdCompressor [serializer]
+     PStoreSerializer
+     (-deserialize [_ read-handlers bytes]
+       (-deserialize serializer read-handlers (zstd/decompress bytes)))
+     (-serialize [_ _bytes write-handlers val]
+       (stored-zstd-frame (-serialize serializer nil write-handlers val)))))
+
 (defn zstd-compressor
-  "A zstd compressor (byte 2). Requires com.github.luben/zstd-jni on the
-  classpath; without it this returns a compressor that throws a typed error
-  naming the missing dependency, rather than failing at namespace load."
+  "A zstd compressor (byte 2). On the JVM it compresses with zstd-java. In
+  ClojureScript it reads any zstd frame with @replikativ/zstd and writes
+  uncompressed zstd frames; it does not compress there."
   [serializer]
   #?(:clj (if-let [f @zstd-ctor]
             (f serializer)
             (unsupported-zstd-compressor serializer))
-     :cljs (unsupported-zstd-compressor serializer)))
+     :cljs (->ZstdCompressor serializer)))
 
 #?(:clj
    (defn lz4-compressor [serializer]

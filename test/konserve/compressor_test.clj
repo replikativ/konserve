@@ -13,6 +13,7 @@
             [konserve.protocols :as p]
             [konserve.serializers :as ser])
   (:import [java.io ByteArrayInputStream ByteArrayOutputStream]
+           [java.util Base64]
            [net.jpountz.lz4 LZ4FrameInputStream LZ4FrameOutputStream]))
 
 (defn- round-trip
@@ -23,13 +24,6 @@
     [(count (.toByteArray baos))
      (p/-deserialize compressor (atom {})
                      (ByteArrayInputStream. (.toByteArray baos)))]))
-
-(def ^:private zstd?
-  "Whether com.github.luben/zstd-jni is on the classpath. It is an OPTIONAL
-  dependency, so both branches are real and both are asserted below -- a test
-  that silently skipped when it was absent would make `clj -M:test` green while
-  covering nothing. Run the full matrix with `clj -M:zstd:test`."
-  (try (Class/forName "com.github.luben.zstd.Zstd") true (catch Throwable _ false)))
 
 (def ^:private payload
   ;; Repetitive the way serialized data actually is: the same keys over and
@@ -89,22 +83,49 @@
                                    (atom {})
                                    (ByteArrayInputStream. via-konserve))))))))
 
-(deftest zstd-degrades-to-a-typed-error-when-absent
-  (testing "an optional dependency must fail with something actionable, not a
-            ClassNotFoundError at namespace load"
-    (if zstd?
-      (is (= 2 (get c/compressor->byte (c/get-compressor :zstd)))
-          "present: resolves to byte 2")
-      (let [e (try (round-trip (c/zstd-compressor (ser/fressian-serializer)) 1)
-                   (catch clojure.lang.ExceptionInfo e e))]
-        (is (= :konserve/missing-optional-dependency (:type (ex-data e))))
-        (is (= 'com.github.luben/zstd-jni (:dependency (ex-data e)))
-            "the message names the dependency to add")))))
+(deftest zstd-is-always-available-on-the-jvm
+  (testing "zstd-java is a regular dependency, so byte 2 is the real
+            compressor, not the unsupported stub"
+    (is (= "konserve.compressor.zstd.ZstdCompressor"
+           (.getName (class (c/zstd-compressor (ser/fressian-serializer))))))))
+
+(def ^:private zstd-jni-frame
+  ;; What the zstd-jni compressor (konserve before zstd-java) wrote for
+  ;; {:legacy "written by the zstd-jni compressor" :n (range 40) :k :konserve/zstd}
+  ;; through fressian: a frame from a streaming writer, so it declares no
+  ;; content size (frame header descriptor 0x00) and has no checksum.
+  "KLUv/QBYsQMAwOrK983gbGVnYWN54yJ3cml0dGVuIGJ5IHRoZSB6c3RkLWpuaSBjb21wcmVzc29yyvfN227sKAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJifK983ba8rN4whrb25zZXJ2Zc3eenN0ZA==")
+
+(deftest zstd-reads-frames-written-by-zstd-jni
+  (testing "stores written before the switch to zstd-java stay readable: their
+            frames carry no content size, so they take the streaming path"
+    (let [frame (.decode (Base64/getDecoder) ^String zstd-jni-frame)]
+      (is (zero? (aget frame 4)) "the fixture really is a sizeless stream frame")
+      (is (= {:legacy "written by the zstd-jni compressor" :n (range 40) :k :konserve/zstd}
+             (p/-deserialize (c/zstd-compressor (ser/fressian-serializer)) (atom {})
+                             (ByteArrayInputStream. frame)))))))
+
+(deftest zstd-frames-declare-size-and-checksum
+  (testing "a frame now carries its content size, so readers decompress it in
+            one call, and an XXH64 checksum, so corruption is detected"
+    (let [baos (ByteArrayOutputStream.)
+          _ (p/-serialize (c/zstd-compressor (ser/fressian-serializer)) baos (atom {}) payload)
+          frame (.toByteArray baos)
+          fhd (aget frame 4)]
+      (is (pos? (bit-and fhd 0x04)) "checksum flag")
+      (is (or (pos? (bit-and fhd 0xC0)) (pos? (bit-and fhd 0x20))) "content size present")
+      (testing "and a flipped byte in the compressed body is rejected"
+        (let [bad (aclone frame)
+              i (quot (alength bad) 2)]
+          (aset bad i (unchecked-byte (bit-xor (aget bad i) 0x55)))
+          (is (thrown? Exception
+                       (p/-deserialize (c/zstd-compressor (ser/fressian-serializer)) (atom {})
+                                       (ByteArrayInputStream. bad)))))))))
 
 (deftest compressors-round-trip-and-actually-compress
-  (doseq [[label compressor] (cond-> [["null" (c/null-compressor (ser/fressian-serializer))]
-                                      ["lz4"  (c/lz4-compressor (ser/fressian-serializer))]]
-                               zstd? (conj ["zstd" (c/zstd-compressor (ser/fressian-serializer))]))]
+  (doseq [[label compressor] [["null" (c/null-compressor (ser/fressian-serializer))]
+                              ["lz4"  (c/lz4-compressor (ser/fressian-serializer))]
+                              ["zstd" (c/zstd-compressor (ser/fressian-serializer))]]]
     (testing label
       (let [[n back] (round-trip compressor payload)]
         (is (= payload back) "value survives")
@@ -119,7 +140,7 @@
             4767 B in 1602 us. That measurement is why :lz4 stayed the FAST
             compressor: whoever picks it wants speed, and ratio is what :zstd
             is for."
-    (when zstd?
+    (do
       (let [ser (ser/fressian-serializer)
             [lz4-n _] (round-trip (c/lz4-compressor ser) payload)
             [zstd-n _] (round-trip (c/zstd-compressor ser) payload)]
@@ -134,8 +155,7 @@
     ;; silently produced header byte 0 -- the default null compressor -- and
     ;; still "passed" the round trip, which is why the header byte is asserted
     ;; rather than just the value coming back.
-    (doseq [[label kw expected-byte] (cond-> [["lz4" :lz4 1]]
-                                       zstd? (conj ["zstd" :zstd 2]))]
+    (doseq [[label kw expected-byte] [["lz4" :lz4 1] ["zstd" :zstd 2]]]
       (let [dir (str (System/getProperty "java.io.tmpdir") "/konserve-compressor-" label)]
         (delete-store dir)
         (try
