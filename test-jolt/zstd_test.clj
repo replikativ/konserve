@@ -143,8 +143,11 @@
 
 (deftest without-libzstd-the-error-is-typed
   (is (true? (zstd/available?)))
+  (is (= #{:none :zstd} (c/available-compressors))
+      "stores report zstd where libzstd loads, so new data may choose it")
   (with-redefs [zstd/native-zstd (delay {:error (ex-info "libzstd did not load" {})})]
     (is (false? (zstd/available?)))
+    (is (= #{:none} (c/available-compressors)))
     (doseq [f [#(frame-of (compressor) {:a 1})
                #(read-frame (compressor) (unbase64 zstd-java-frame))]]
       (let [e (try (f) nil (catch clojure.lang.ExceptionInfo e e))]
