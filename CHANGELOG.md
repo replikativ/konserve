@@ -5,6 +5,7 @@ All notable, user-visible changes to konserve are documented here.
 ## Unreleased
 
 ### Added
+- **`:zstd` works on every platform.** On the JVM,
 - **Ask a store which compressors it writes, and switch the one it writes new
   values with.** `konserve.core/supported-compressors` returns the compressor
   types a connected store can write on this platform (`:none` included), and
@@ -38,9 +39,18 @@ All notable, user-visible changes to konserve are documented here.
     or 22.12 or newer, to `require` it.
   - `zstd-compressor` accepts its `level` argument and ignores it: zstd-java
     has one level.
-  - Byte 2 is unavailable only on Jolt, where it throws
-    `:konserve/unsupported-compressor` (previously
+  - On Jolt, byte 2 uses the system libzstd through `jolt.ffi`, declared as an
+    optional `:jolt/native`. It writes level-3 frames with content size and
+    checksum, verified like the JVM's, and reads what zstd-java, the
+    ClojureScript compressor and zstd-jni wrote, including concatenated and
+    skippable frames. Without libzstd, konserve still loads and byte 2 throws
+    `:konserve/unsupported-compressor` when used (previously
     `:konserve/missing-optional-dependency` when zstd-jni was absent).
+    When konserve comes from a jar, whose `deps.edn` Jolt does not read, the
+    first zstd use loads libzstd from the same candidates.
+    `interop/check-jolt-encoding.sh` checks that the JVM and Node read zstd
+    stores Jolt wrote and Jolt reads theirs, and that Jolt and the JVM read
+    each other's AES stores.
 - **Paged GC sweeps and non-atomic batch deletion.** `konserve.gc/sweep!`
   reads key metadata one page at a time where a store supports it
   (`PKeyPage`; `k/key-page`), instead of materializing every key, and deletes

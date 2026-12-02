@@ -1,0 +1,302 @@
+(ns konserve.compressor.zstd
+  "Zstandard compressor, compressor byte **2**, on Jolt: the system libzstd
+  through jolt.ffi. Jolt loads this file in place of zstd.clj, so
+  konserve.compressor requires the same namespace on both.
+
+  libzstd is an optional native (see :jolt/native in deps.edn). Jolt reads
+  that declaration only from a deps.edn, not from a jar, so when nothing has
+  loaded libzstd by the first use this loads it from the same candidates.
+  Without it konserve still loads, and using byte 2 throws
+  {:type :konserve/unsupported-compressor :compressor :zstd}.
+
+  Frames are what the JVM writes and reads: one standard frame per part, with
+  its content size and an XXH64 checksum, at level 3. The bytes differ from
+  zstd-java's, which no reader depends on. The read side takes what any zstd
+  writer produced: frames with a content size are decompressed in one call,
+  and everything else goes through the stream decoder -- sizeless frames from
+  konserve's earlier zstd-jni writer, and frames declaring a size implausible
+  for their length."
+  (:require [jolt.ffi :as ffi]
+            [konserve.protocols :refer [PStoreSerializer -serialize -deserialize]])
+  (:import [java.io ByteArrayInputStream ByteArrayOutputStream InputStream OutputStream]
+           [java.util Arrays]))
+
+(ffi/defcfn ^:private c-version        "ZSTD_versionNumber"        [] :uint)
+(ffi/defcfn ^:private c-is-error       "ZSTD_isError"              [:size_t] :uint)
+(ffi/defcfn ^:private c-error-name     "ZSTD_getErrorName"         [:size_t] :string)
+(ffi/defcfn ^:private c-compress-bound "ZSTD_compressBound"        [:size_t] :size_t)
+(ffi/defcfn ^:private c-create-cctx    "ZSTD_createCCtx"           [] :pointer)
+(ffi/defcfn ^:private c-free-cctx      "ZSTD_freeCCtx"             [:pointer] :size_t)
+(ffi/defcfn ^:private c-cctx-set       "ZSTD_CCtx_setParameter"    [:pointer :int :int] :size_t)
+(ffi/defcfn ^:private c-compress2      "ZSTD_compress2"
+  [:pointer :pointer :size_t :pointer :size_t] :size_t)
+(ffi/defcfn ^:private c-create-dctx    "ZSTD_createDCtx"           [] :pointer)
+(ffi/defcfn ^:private c-free-dctx      "ZSTD_freeDCtx"             [:pointer] :size_t)
+(ffi/defcfn ^:private c-dctx-reset     "ZSTD_DCtx_reset"           [:pointer :int] :size_t)
+;; unsigned long long, read signed: ZSTD_CONTENTSIZE_UNKNOWN is -1 and
+;; ZSTD_CONTENTSIZE_ERROR -2. The first frame's size only; the stable API has
+;; no sum over concatenated frames (ZSTD_findDecompressedSize is experimental).
+(ffi/defcfn ^:private c-frame-content-size "ZSTD_getFrameContentSize" [:pointer :size_t] :int64)
+(ffi/defcfn ^:private c-decompress-dctx "ZSTD_decompressDCtx"
+  [:pointer :pointer :size_t :pointer :size_t] :size_t)
+(ffi/defcfn ^:private c-decompress-stream "ZSTD_decompressStream" [:pointer :pointer :pointer] :size_t)
+(ffi/defcfn ^:private c-dstream-out-size "ZSTD_DStreamOutSize" [] :size_t)
+(ffi/defcfn ^:private c-sizeof-dctx    "ZSTD_sizeof_DCtx"          [:pointer] :size_t)
+
+(def ^:private ZSTD_c_compressionLevel 100)
+(def ^:private ZSTD_c_contentSizeFlag 200)
+(def ^:private ZSTD_c_checksumFlag 201)
+(def ^:private ZSTD_reset_session_only 1)
+(def ^:private level 3)
+
+;; ZSTD_inBuffer and ZSTD_outBuffer have the same shape: {ptr, size, pos}.
+(def ^:private zbuffer
+  (ffi/layout [:struct [[:ptr :pointer] [:size :size_t] [:pos :size_t]]]))
+
+(def ^:private min-version
+  ;; ZSTD_compress2 and ZSTD_CCtx_setParameter are stable from 1.4.0
+  10400)
+
+(def ^:private libzstd
+  ;; The candidates of the :jolt/native declaration in deps.edn
+  {:darwin ["/opt/homebrew/opt/zstd/lib/libzstd.1.dylib"
+            "/usr/local/opt/zstd/lib/libzstd.1.dylib"
+            "/opt/local/lib/libzstd.1.dylib"
+            "libzstd.1.dylib"]
+   :linux ["libzstd.so.1" "libzstd.so"]
+   :windows ["libzstd.dll" "zstd.dll"]})
+
+(defn- load-libzstd!
+  "Load libzstd unless something already provides it: a :jolt/native
+  declaration is not read when konserve comes from a jar. A failure is left
+  to the version probe, which reports it."
+  []
+  (when-not (ffi/find-symbol "ZSTD_versionNumber")
+    (try (ffi/load-library libzstd) (catch Throwable _ nil))))
+
+(def ^:private native-zstd
+  ;; The first call into an optional native that did not load throws; this
+  ;; makes that one probe, and its answer, the whole availability check.
+  (delay (try (load-libzstd!)
+              (let [v (c-version)]
+                (if (< v min-version)
+                  {:error (ex-info (str "libzstd " v " is older than 1.4.0") {:version v})}
+                  {:version v}))
+              (catch Throwable e {:error e}))))
+
+(defn available?
+  "Whether byte 2 works in this process: libzstd loaded and is at least 1.4.0.
+  Probed once, on the first call or the first use of the compressor."
+  []
+  (nil? (:error @native-zstd)))
+
+(defn- ensure-native! []
+  (let [{:keys [error]} @native-zstd]
+    (when error
+      (throw (ex-info (str "zstd compressor unavailable on this platform: " (ex-message error))
+                      {:type :konserve/unsupported-compressor :compressor :zstd}
+                      error)))))
+
+(defn- check!
+  "r, unless it is a zstd error code."
+  [r what]
+  (if (zero? (c-is-error r))
+    r
+    (throw (ex-info (str "zstd " what " failed: " (c-error-name r))
+                    {:type :konserve/zstd-error :op what :error (c-error-name r)}))))
+
+(defn- verify-writes?
+  "konserve.compressor/*verify-zstd-writes*, looked up rather than required:
+  konserve.compressor requires this namespace. True when it is not loaded."
+  []
+  (if-let [v (resolve 'konserve.compressor/*verify-zstd-writes*)]
+    (boolean @v)
+    true))
+
+;; -- contexts -----------------------------------------------------------------
+;; A context is reused across calls; making one costs more than compressing a
+;; small node. Each call takes one from the pool, at most this many stay.
+
+(def ^:private pool-max 16)
+(def ^:private cctxs (atom ()))
+(def ^:private dctxs (atom ()))
+
+(defn- take-ctx! [pool create]
+  (let [p @pool]
+    (cond (empty? p) (create)
+          (compare-and-set! pool p (rest p)) (first p)
+          :else (recur pool create))))
+
+(def ^:private dctx-keep-max
+  ;; A decompression context keeps the window of the largest frame it decoded,
+  ;; up to 128 MiB, and a corrupted size field can ask for that much. One
+  ;; larger than this is freed rather than pooled.
+  (* 8 1024 1024))
+
+(defn- small-dctx? [d]
+  (<= (c-sizeof-dctx d) dctx-keep-max))
+
+(defn- give-ctx! [pool ctx free keep?]
+  (let [p @pool]
+    (cond (or (>= (count p) pool-max) (not (keep? ctx))) (free ctx)
+          (compare-and-set! pool p (conj p ctx)) nil
+          :else (recur pool ctx free keep?))))
+
+(defn- new-cctx []
+  (let [c (c-create-cctx)]
+    (when (ffi/null? c)
+      (throw (ex-info "zstd: could not allocate a compression context"
+                      {:type :konserve/zstd-error :op "createCCtx"})))
+    (try
+      (check! (c-cctx-set c ZSTD_c_compressionLevel level) "setParameter")
+      (check! (c-cctx-set c ZSTD_c_contentSizeFlag 1) "setParameter")
+      (check! (c-cctx-set c ZSTD_c_checksumFlag 1) "setParameter")
+      c
+      (catch Throwable e
+        (c-free-cctx c)
+        (throw e)))))
+
+(defn- new-dctx []
+  (let [d (c-create-dctx)]
+    (when (ffi/null? d)
+      (throw (ex-info "zstd: could not allocate a decompression context"
+                      {:type :konserve/zstd-error :op "createDCtx"})))
+    d))
+
+(defmacro ^:private with-ctx [[sym pool create free keep?] & body]
+  `(let [~sym (take-ctx! ~pool ~create)]
+     (try ~@body (finally (give-ctx! ~pool ~sym ~free ~keep?)))))
+
+(defn- reset-dctx!
+  "A decompression context that failed mid-frame is reset before it is pooled."
+  [d]
+  (c-dctx-reset d ZSTD_reset_session_only))
+
+;; -- compression ----------------------------------------------------------------
+
+(defn- compress
+  "One zstd frame of `raw`, with its content size and checksum."
+  ^bytes [^bytes raw]
+  (let [n (alength raw)
+        cap (c-compress-bound n)]
+    (ffi/with-alloc [src (max 1 n)]
+      (ffi/with-alloc [dst cap]
+        (ffi/write-array src raw)
+        (with-ctx [c cctxs new-cctx c-free-cctx any?]
+          (let [m (check! (c-compress2 c dst cap src n) "compress")]
+            (ffi/read-array dst m)))))))
+
+;; -- decompression ----------------------------------------------------------------
+
+(defn- one-shot-limit
+  "The largest declared size decompressed in one call for `n` bytes of input.
+  The size field is not covered by the checksum, so a corrupted one must not
+  decide an allocation: above this, the stream decoder runs, which allocates
+  as it goes."
+  [n]
+  (max (bit-shift-left 1 20) (* 64 n)))
+
+(defn- stream-decompress
+  "The content of the zstd data at `src` (`n` bytes), decoded a block at a
+  time. Reads concatenated and skippable frames, and frames that do not
+  declare their size."
+  ^bytes [src n]
+  (let [chunk (c-dstream-out-size)
+        buf (byte-array chunk)
+        acc (ByteArrayOutputStream.)]
+    (with-ctx [d dctxs new-dctx c-free-dctx small-dctx?]
+      (c-dctx-reset d ZSTD_reset_session_only)
+      (ffi/with-alloc [out-mem chunk]
+        (ffi/with-alloc [in (ffi/layout-size zbuffer)]
+          (ffi/with-alloc [out (ffi/layout-size zbuffer)]
+            (ffi/write in zbuffer {:ptr src :size n :pos 0})
+            (try
+              (loop [last-ret 0]
+                (let [in-pos (ffi/read-field in zbuffer :pos)]
+                  (if (and (== in-pos n) (zero? last-ret))
+                    (.toByteArray acc)
+                    (do
+                      (ffi/write out zbuffer {:ptr out-mem :size chunk :pos 0})
+                      (let [r (check! (c-decompress-stream d out in) "decompress")
+                            produced (ffi/read-field out zbuffer :pos)]
+                        (when (pos? produced)
+                          (ffi/read-into! out-mem :byte buf 0 0 produced)
+                          (.write acc buf 0 produced))
+                        ;; all input consumed, the frame unfinished, and nothing
+                        ;; left to flush: the data ends inside a frame
+                        (when (and (== n (ffi/read-field in zbuffer :pos))
+                                   (pos? r)
+                                   (< produced chunk))
+                          (throw (ex-info "zstd decompress failed: truncated input"
+                                          {:type :konserve/zstd-error :op "decompress"
+                                           :error "truncated input"})))
+                        (recur r))))))
+              (catch Throwable e
+                (reset-dctx! d)
+                (throw e)))))))))
+
+(defn- one-shot
+  "The content of the `n` bytes of zstd data at `src` decompressed in one call,
+  or nil when that does not apply and the caller should stream: no declared
+  size, an implausible one, or data the call rejects (concatenated or
+  skippable frames -- and corrupt data, which the stream then rejects with its
+  own error)."
+  ^bytes [src n]
+  (let [size (c-frame-content-size src n)]
+    (when (and (<= 0 size) (<= size (one-shot-limit n)))
+      (ffi/with-alloc [dst (max 1 size)]
+        (with-ctx [d dctxs new-dctx c-free-dctx small-dctx?]
+          (let [m (c-decompress-dctx d dst size src n)]
+            (if (and (zero? (c-is-error m)) (== m size))
+              (ffi/read-array dst m)
+              (do (reset-dctx! d) nil))))))))
+
+(defn- decompress-all
+  "The content of the zstd data in `in`: one call where that applies,
+  otherwise through the stream decoder."
+  ^bytes [^bytes in]
+  (let [n (alength in)]
+    (ffi/with-alloc [src (max 1 n)]
+      (ffi/write-array src in)
+      (or (one-shot src n)
+          (stream-decompress src n)))))
+
+(defn- verify-frame!
+  "Decompress the frame just written and compare it with what was compressed.
+  A compressor bug that writes an undecodable or wrong frame then fails the
+  write, while the previous value is still in place, instead of losing data
+  at the next read."
+  [^bytes frame ^bytes raw]
+  (let [^bytes back (try (decompress-all frame)
+                         (catch Exception e
+                           (throw (ex-info "zstd frame failed verification: it does not decompress"
+                                           {:type :konserve/zstd-verification-failed
+                                            :size (alength raw)}
+                                           e))))]
+    (when-not (Arrays/equals back raw)
+      (throw (ex-info "zstd frame failed verification: it decompresses to different bytes"
+                      {:type :konserve/zstd-verification-failed
+                       :size (alength raw)})))))
+
+(defrecord ZstdCompressor [serializer]
+  PStoreSerializer
+  (-deserialize [_ read-handlers bytes]
+    (ensure-native!)
+    (let [in (.readAllBytes ^InputStream bytes)]
+      (-deserialize serializer read-handlers
+                    (ByteArrayInputStream. (decompress-all in)))))
+  (-serialize [_ bytes write-handlers val]
+    (ensure-native!)
+    (let [bos (ByteArrayOutputStream.)
+          _ (-serialize serializer bos write-handlers val)
+          raw (.toByteArray bos)
+          frame (compress raw)]
+      (when (verify-writes?)
+        (verify-frame! frame raw))
+      (.write ^OutputStream bytes frame 0 (alength frame)))))
+
+(defn zstd-compressor
+  "A zstd compressor wrapping `serializer`. The `level` arity is kept for
+  compatibility with the JVM and ignored: frames are written at level 3."
+  ([serializer] (->ZstdCompressor serializer))
+  ([serializer _level] (->ZstdCompressor serializer)))

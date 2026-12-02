@@ -1,5 +1,17 @@
 {:paths ["src" "target/classes" "resources"]
  :deps/prep-lib {:ensure "target/classes" :alias :build :fn javac}
+ ;; Jolt only: compressor byte 2 binds the system libzstd through jolt.ffi
+ ;; (src/konserve/compressor/zstd.jolt). Optional, so konserve loads on a host
+ ;; without it and byte 2 throws a typed :konserve/unsupported-compressor
+ ;; when used. On macOS the Homebrew and MacPorts paths come first, then the
+ ;; versioned name.
+ :jolt/native [{:name "zstd" :optional true
+                :darwin ["/opt/homebrew/opt/zstd/lib/libzstd.1.dylib"
+                         "/usr/local/opt/zstd/lib/libzstd.1.dylib"
+                         "/opt/local/lib/libzstd.1.dylib"
+                         "libzstd.1.dylib"]
+                :linux ["libzstd.so.1" "libzstd.so"]
+                :windows ["libzstd.dll" "zstd.dll"]}]
  :deps {org.clojure/clojure {:mvn/version "1.11.1"}
         org.clojure/data.fressian {:mvn/version "1.0.0"} ;; for filestore
         mvxcvi/clj-cbor {:mvn/version "1.1.1"} ;; legacy: serializer byte 2, JVM-only

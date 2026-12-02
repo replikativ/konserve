@@ -1,9 +1,9 @@
 (ns konserve.compressor
   (:require [konserve.protocols :refer [PStoreSerializer -serialize -deserialize]]
             [konserve.utils :refer [invert-map]]
-            ;; Jolt reads :clj branches but has no Java classes, so it skips
-            ;; the JVM compressor; :jolt has to come first.
-            #?@(:jolt [] :clj [[konserve.compressor.zstd :as zstd-jvm]])
+            ;; On Jolt, which reads :clj branches, this namespace is
+            ;; zstd.jolt (libzstd through jolt.ffi) instead of zstd.clj.
+            #?@(:clj [[konserve.compressor.zstd :as zstd-host]])
             #?(:cljs ["@replikativ/zstd" :as zstd])
             #?(:cljs ["@replikativ/zstd/compress" :as zstd-compress]))
   #?(:clj (:import [net.jpountz.lz4 LZ4FrameOutputStream LZ4FrameInputStream])))
@@ -124,11 +124,11 @@
 (defn zstd-compressor
   "A zstd compressor (byte 2). On the JVM it uses zstd-java, in ClojureScript
   the npm package replikativ/zstd, a port of zstd-java's compressor that
-  writes the same frames. Frames are verified after writing unless *verify-zstd-writes* is
-  false. On Jolt it throws a typed error when used."
+  writes the same frames, and on Jolt the system libzstd. Frames are verified
+  after writing unless *verify-zstd-writes* is false. On a Jolt without
+  libzstd it throws a typed error when used."
   [serializer]
-  #?(:jolt (unsupported-zstd-compressor serializer)
-     :clj (zstd-jvm/zstd-compressor serializer)
+  #?(:clj (zstd-host/zstd-compressor serializer)
      :cljs (->ZstdCompressor serializer)))
 
 #?(:clj
