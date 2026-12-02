@@ -84,7 +84,8 @@
                                    (ByteArrayInputStream. via-konserve))))))))
 
 (deftest zstd-is-always-available-on-the-jvm
-  (testing "zstd-java is a regular dependency, so byte 2 is the real
+  (testing "zstd-java is a regular dependency, required statically -- so it
+            is compiled into native images too -- and byte 2 is the real
             compressor, not the unsupported stub"
     (is (= "konserve.compressor.zstd.ZstdCompressor"
            (.getName (class (c/zstd-compressor (ser/fressian-serializer))))))))

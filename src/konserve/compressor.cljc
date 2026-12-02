@@ -1,6 +1,9 @@
 (ns konserve.compressor
   (:require [konserve.protocols :refer [PStoreSerializer -serialize -deserialize]]
             [konserve.utils :refer [invert-map]]
+            ;; Jolt reads :clj branches but has no Java classes, so it skips
+            ;; the JVM compressor; :jolt has to come first.
+            #?@(:jolt [] :clj [[konserve.compressor.zstd :as zstd-jvm]])
             #?(:cljs ["@replikativ/zstd" :as zstd]))
   #?(:clj (:import [net.jpountz.lz4 LZ4FrameOutputStream LZ4FrameInputStream])))
 
@@ -75,16 +78,6 @@
 (defn unsupported-zstd-compressor [serializer]
   (UnsupportedZstdCompressor. serializer))
 
-#?(:clj
-   (def ^:private zstd-ctor
-     ;; Resolved on first use rather than required: konserve.compressor.zstd
-     ;; is JVM code (zstd-java), and runtimes that read :clj branches without
-     ;; Java classes (Jolt) must still load this namespace. There, byte 2
-     ;; throws a typed error when used.
-     (delay
-       (try (requiring-resolve 'konserve.compressor.zstd/zstd-compressor)
-            (catch Throwable _ nil)))))
-
 #?(:cljs
    (defn- stored-zstd-frame
      "A standard zstd frame holding `data` uncompressed: raw blocks of at most
@@ -131,11 +124,11 @@
 (defn zstd-compressor
   "A zstd compressor (byte 2). On the JVM it compresses with zstd-java. In
   ClojureScript it reads any zstd frame with @replikativ/zstd and writes
-  uncompressed zstd frames; it does not compress there."
+  uncompressed zstd frames; it does not compress there. On Jolt it throws a
+  typed error when used."
   [serializer]
-  #?(:clj (if-let [f @zstd-ctor]
-            (f serializer)
-            (unsupported-zstd-compressor serializer))
+  #?(:jolt (unsupported-zstd-compressor serializer)
+     :clj (zstd-jvm/zstd-compressor serializer)
      :cljs (->ZstdCompressor serializer)))
 
 #?(:clj
