@@ -5,6 +5,30 @@ All notable, user-visible changes to konserve are documented here.
 ## Unreleased
 
 ### Added
+- **`:zstd` works everywhere, with no native dependency.** On the JVM,
+  compressor byte 2 now uses the pure-Java
+  [zstd-java](https://github.com/replikativ/zstd-java), a regular dependency,
+  so it no longer needs `com.github.luben/zstd-jni` and works in GraalVM native
+  images. Each frame now declares its content size and carries a checksum, and
+  is compressed and decompressed in one call instead of through a stream per
+  blob. ClojureScript now compresses too, through the npm package
+  [@replikativ/zstd](https://github.com/replikativ/zstd-js) (a port of
+  zstd-java that writes the same frames), which shadow-cljs installs from
+  konserve's `deps.cljs`. Blobs written through zstd-jni stay readable on both
+  platforms. Every zstd frame is decompressed and compared with its input
+  before the blob is stored (`konserve.compressor/*verify-zstd-writes*`,
+  default true), so a compressor bug fails the write instead of losing data;
+  it costs one decompression per zstd write. Requirements and changes that
+  come with it:
+  - zstd-java needs JDK 17, and konserve now loads it on the JVM whether or
+    not `:zstd` is selected. konserve therefore needs JDK 17 or newer.
+  - `@replikativ/zstd` is an ES module. Node targets need Node 20.19 or newer,
+    or 22.12 or newer, to `require` it.
+  - `zstd-compressor` accepts its `level` argument and ignores it: zstd-java
+    has one level.
+  - Byte 2 is unavailable only on Jolt, where it throws
+    `:konserve/unsupported-compressor` (previously
+    `:konserve/missing-optional-dependency` when zstd-jni was absent).
 - **Paged GC sweeps and non-atomic batch deletion.** `konserve.gc/sweep!`
   reads key metadata one page at a time where a store supports it
   (`PKeyPage`; `k/key-page`), instead of materializing every key, and deletes

@@ -9,9 +9,7 @@ orbs:
 # konserve into its `dthk` binary, so a reflective call added here becomes a
 # runtime failure in a shipped artifact. Gate on our own namespaces only — a
 # dependency's warnings are real but are not fixable from here.
-#
-# Runs with :zstd so the optional compressor is checked too; without it that
-# namespace fails to load and would be skipped silently.
+
 jobs:
   reflection:
     docker:
@@ -24,7 +22,7 @@ jobs:
             NSES=$(find src -name '*.clj' -o -name '*.cljc' \
                      | sed 's|^src/||; s|\.cljc\?$||; s|/|.|g; s|_|-|g' \
                      | sort -u | sed "s/^/'/" | tr '\n' ' ')
-            clojure -M:zstd -e "(set! *warn-on-reflection* true)(doseq [n [$NSES]] (require n))(println :loaded)" \
+            clojure -M -e "(set! *warn-on-reflection* true)(doseq [n [$NSES]] (require n))(println :loaded)" \
               > /tmp/refl.out 2> /tmp/refl.err || { cat /tmp/refl.err; exit 1; }
             if grep -q '^Reflection warning.*konserve/' /tmp/refl.err; then
               echo "Reflective calls in konserve sources:"

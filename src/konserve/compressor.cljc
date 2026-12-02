@@ -1,6 +1,11 @@
 (ns konserve.compressor
   (:require [konserve.protocols :refer [PStoreSerializer -serialize -deserialize]]
-            [konserve.utils :refer [invert-map]])
+            [konserve.utils :refer [invert-map]]
+            ;; Jolt reads :clj branches but has no Java classes, so it skips
+            ;; the JVM compressor; :jolt has to come first.
+            #?@(:jolt [] :clj [[konserve.compressor.zstd :as zstd-jvm]])
+            #?(:cljs ["@replikativ/zstd" :as zstd])
+            #?(:cljs ["@replikativ/zstd/compress" :as zstd-compress]))
   #?(:clj (:import [net.jpountz.lz4 LZ4FrameOutputStream LZ4FrameInputStream])))
 
 (defrecord NullCompressor [serializer]
@@ -20,13 +25,11 @@
 (defrecord UnsupportedZstdCompressor [serializer]
   PStoreSerializer
   (-deserialize [_ _read-handlers _bytes]
-    (throw (ex-info "zstd compressor unavailable: add com.github.luben/zstd-jni to your dependencies"
-                    {:type :konserve/missing-optional-dependency
-                     :dependency 'com.github.luben/zstd-jni})))
+    (throw (ex-info "zstd compressor unavailable on this platform"
+                    {:type :konserve/unsupported-compressor :compressor :zstd})))
   (-serialize [_ _bytes _write-handlers _val]
-    (throw (ex-info "zstd compressor unavailable: add com.github.luben/zstd-jni to your dependencies"
-                    {:type :konserve/missing-optional-dependency
-                     :dependency 'com.github.luben/zstd-jni}))))
+    (throw (ex-info "zstd compressor unavailable on this platform"
+                    {:type :konserve/unsupported-compressor :compressor :zstd}))))
 
 #?(:clj
    ;; LZ4 stays the FAST compressor.
@@ -76,23 +79,57 @@
 (defn unsupported-zstd-compressor [serializer]
   (UnsupportedZstdCompressor. serializer))
 
-#?(:clj
-   (def ^:private zstd-ctor
-     ;; Resolved once, reflectively, so zstd-jni stays optional. delay rather
-     ;; than a top-level try so a classpath without it costs nothing at load.
-     (delay
-       (try (requiring-resolve 'konserve.compressor.zstd/zstd-compressor)
-            (catch Throwable _ nil)))))
+(def ^:dynamic *verify-zstd-writes*
+  "Whether a zstd frame is decompressed and compared with its input right after
+  it is written, before the blob is stored (default true). A compressor bug
+  that writes an undecodable or wrong frame then fails the write, with the
+  previous value still in place, instead of losing data at the next read.
+  zstd-java 0.1.13 had such a bug. It costs one decompression per zstd write,
+  roughly a third to a half of the compression time. Change it process-wide
+  with alter-var-root; a binding does not reach konserve's asynchronous write
+  path."
+  true)
+
+#?(:cljs
+   (defn- verify-zstd-frame! [^js frame ^js raw]
+     (let [back (try (zstd/decompress frame)
+                     (catch :default e
+                       (throw (ex-info "zstd frame failed verification: it does not decompress"
+                                       {:type :konserve/zstd-verification-failed
+                                        :size (.-length raw)}
+                                       e))))
+           n (.-length raw)]
+       (when-not (and (== n (.-length back))
+                      (loop [i 0]
+                        (or (== i n)
+                            (and (== (aget back i) (aget raw i)) (recur (inc i))))))
+         (throw (ex-info "zstd frame failed verification: it decompresses to different bytes"
+                         {:type :konserve/zstd-verification-failed :size n}))))))
+
+#?(:cljs
+   (defrecord ZstdCompressor [serializer]
+     PStoreSerializer
+     (-deserialize [_ read-handlers bytes]
+       (-deserialize serializer read-handlers (zstd/decompress bytes)))
+     (-serialize [_ _bytes write-handlers val]
+       (let [raw (-serialize serializer nil write-handlers val)]
+         (if (instance? js/Uint8Array raw)
+           (let [frame (zstd-compress/compress raw)]
+             (when *verify-zstd-writes* (verify-zstd-frame! frame raw))
+             frame)
+           (throw (ex-info "the zstd compressor needs a serializer that produces bytes"
+                           {:type :konserve/unsupported-compressor :compressor :zstd
+                            :serializer (type serializer)})))))))
 
 (defn zstd-compressor
-  "A zstd compressor (byte 2). Requires com.github.luben/zstd-jni on the
-  classpath; without it this returns a compressor that throws a typed error
-  naming the missing dependency, rather than failing at namespace load."
+  "A zstd compressor (byte 2). On the JVM it uses zstd-java, in ClojureScript
+  the npm package replikativ/zstd, a port of zstd-java's compressor that
+  writes the same frames. Frames are verified after writing unless *verify-zstd-writes* is
+  false. On Jolt it throws a typed error when used."
   [serializer]
-  #?(:clj (if-let [f @zstd-ctor]
-            (f serializer)
-            (unsupported-zstd-compressor serializer))
-     :cljs (unsupported-zstd-compressor serializer)))
+  #?(:jolt (unsupported-zstd-compressor serializer)
+     :clj (zstd-jvm/zstd-compressor serializer)
+     :cljs (->ZstdCompressor serializer)))
 
 #?(:clj
    (defn lz4-compressor [serializer]

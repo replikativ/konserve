@@ -100,12 +100,11 @@ def read_blob(blob):
     if h["compressor"] == 2:
         # STREAMING decompression, not `ZstdDecompressor.decompress`.
         #
-        # konserve writes through zstd-jni's ZstdOutputStream, which cannot
-        # know the total length before it starts, so the frame header carries
-        # no content size. The one-shot API needs that size and fails with
-        # "could not determine content size in frame header". Every
-        # non-Clojure reader hits this; it is a property of the writer, not a
-        # broken blob.
+        # konserve versions before zstd-java wrote through zstd-jni's
+        # ZstdOutputStream, which cannot know the total length before it
+        # starts, so those frames carry no content size. The one-shot API
+        # needs that size and fails with "could not determine content size in
+        # frame header". The streaming API reads old and new frames alike.
         d = zstandard.ZstdDecompressor()
         # The two segments are compressed SEPARATELY, so metadata can be read
         # without touching the value -- which is the point of storing the

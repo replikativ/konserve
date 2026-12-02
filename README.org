@@ -547,19 +547,24 @@ used by all current backends except lmdb and memory.
 
 *Compression:*
 - =:lz4= — fast, JVM only. Compressor byte 1.
-- =:zstd= — smaller, JVM only. Compressor byte 2. Requires the optional
-  dependency =com.github.luben/zstd-jni=; without it, selecting =:zstd= throws
-  an actionable error rather than failing to load.
+- =:zstd= — smaller. Compressor byte 2, standard zstd frames with their content
+  size and a checksum. The JVM compresses with the pure-Java
+  [[https://github.com/replikativ/zstd-java][zstd-java]], a regular dependency;
+  ClojureScript with [[https://github.com/replikativ/zstd-js][@replikativ/zstd]],
+  a port of it that writes the same frames. Each frame is decompressed and
+  checked against its input before the blob is stored; set
+  =konserve.compressor/*verify-zstd-writes*= to false (with =alter-var-root=)
+  to skip that.
 
 On one 512-datom blob, zstd at its default level 3 was both **23x faster than
 LZ4-HC and roughly half the size** (69 us -> 2507 B against 1602 us -> 4767 B),
 which is why konserve's LZ4 stays the *fast* compressor: whoever selects =:lz4=
 wants speed, and ratio is what =:zstd= is for.
 
-Note for readers outside Clojure: konserve compresses through zstd-jni's
-streaming writer, which cannot know the total length before it starts, so the
-frame header carries **no content size**. A one-shot decompressor fails on
-these frames; use a streaming one. See =interop/read_konserve_blob.py=.
+Note for readers outside Clojure: konserve versions before zstd-java wrote
+byte-2 frames through zstd-jni's streaming writer, whose frame header carries
+**no content size**. A one-shot decompressor fails on those older frames; a
+streaming one reads both. See =interop/read_konserve_blob.py=.
 
 *Encryption:*
 - =:aes-gcm= — AES-256-GCM authenticated encryption. Each metadata/value
