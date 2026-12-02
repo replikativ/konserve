@@ -4,7 +4,8 @@
   a later reader dispatches on."
   (:require [clojure.test :refer [deftest testing is]]
             [konserve.core :as k]
-            [konserve.store :as st])
+            [konserve.store :as st]
+            [konserve.tiered :as tiered])
   (:import [java.io File FileInputStream]))
 
 (defn- fresh-dir [n]
@@ -89,3 +90,15 @@
       (is (= #{2} (set (vals (compressor-bytes dir))))
           "the backend writes zstd; the memory frontend keeps values as they are")
       (is (= {:v (vec (range 200))} (k/get z :x nil {:sync? true}))))))
+
+(deftest tiered-over-a-backend-that-does-not-say
+  (testing "a backend without the protocol (konserve-lmdb, say) answers nil
+            through the tiered store, takes :none and refuses compression"
+    (let [front (st/create-store {:backend :memory :id (random-uuid)} {:sync? true})
+          ts (tiered/connect-tiered-store front (reify Object) :opts {:sync? true})]
+      (is (nil? (k/supported-compressors ts)))
+      (is (some? (k/assoc-compressor ts :none)))
+      (is (some? (k/assoc-compressor ts nil)))
+      (is (= :konserve/unsupported-compressor
+             (try (k/assoc-compressor ts :zstd) nil
+                  (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))))

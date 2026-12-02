@@ -1187,13 +1187,13 @@
     (assoc this :serializers serializers))
 
   PEncodingSupport
-  (-supported-compressors [_] available-compressors)
+  (-supported-compressors [_] (available-compressors))
   (-assoc-compressor [this type]
     (let [type (or type :none)]
-      (when-not (contains? available-compressors type)
+      (when-not (contains? (available-compressors) type)
         (throw (ex-info (str "konserve: compressor " (pr-str type)
                              " is not available here. Available: "
-                             (pr-str (vec (sort available-compressors))) ".")
+                             (pr-str (vec (sort (available-compressors)))) ".")
                         {:type :konserve/unsupported-compressor
                          :compressor type})))
       (let [c (when-not (= :none type) {:type type})]

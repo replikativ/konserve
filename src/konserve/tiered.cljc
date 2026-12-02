@@ -9,11 +9,11 @@
             [konserve.protocols :as protocols :refer [PConditionalWrite -conditional-write-domain -revision
                                                       -exists? -get-meta -get-in -assoc-in
                                                       -update-in -dissoc -bget -bassoc
-                                                      -keys -multi-get -multi-assoc -multi-dissoc -assoc-serializers -assoc-compressor
+                                                      -keys -multi-get -multi-assoc -multi-dissoc -assoc-serializers
                                                       PEDNKeyValueStore PBinaryKeyValueStore
                                                       PKeyIterable PAssocSerializers PEncodingSupport PMultiKeySupport
                                                       PMultiKeyEDNValueStore]]
-            [konserve.utils :refer [meta-update multi-key-capable? supported-compressors kv-keys invoke-write-hooks! #?(:clj async+sync) *default-sync-translation*]
+            [konserve.utils :refer [meta-update multi-key-capable? supported-compressors assoc-compressor kv-keys invoke-write-hooks! #?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             [superv.async :refer [go-try- <?-]]
             [replikativ.logging :as log]))
@@ -876,15 +876,12 @@
   PEncodingSupport
   (-supported-compressors [_] (supported-compressors backend-store))
   (-assoc-compressor [this type]
-    (when-not (contains? (supported-compressors backend-store) (or type :none))
-      (throw (ex-info (str "konserve: the tiered store's backend cannot write "
-                           "compressor " (pr-str type) ".")
-                      {:type :konserve/unsupported-compressor
-                       :compressor type})))
     (clojure.core/assoc this
-                        :backend-store (-assoc-compressor backend-store type)
-                        :frontend-store (if (contains? (supported-compressors frontend-store) (or type :none))
-                                          (-assoc-compressor frontend-store type)
+                        ;; refuses what the backend cannot write
+                        :backend-store (assoc-compressor backend-store type)
+                        :frontend-store (if (contains? (or (supported-compressors frontend-store) #{:none})
+                                                       (or type :none))
+                                          (assoc-compressor frontend-store type)
                                           frontend-store)))
 
   PKeyIterable

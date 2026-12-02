@@ -1246,16 +1246,12 @@
   "`store`, writing new values with compressor `type` (`:lz4`, `:zstd` or
   `:none`), taking effect immediately. Values already written keep theirs: the
   compressor is recorded per value, so a store can hold both. Throws
-  `:konserve/unsupported-compressor` when the store cannot write `type`."
+  `:konserve/unsupported-compressor` when the store cannot write `type`.
+  The store's remembered connect config (`konserve.store/store-config`) is
+  not changed: a store connected again from it writes the configured
+  compressor, so a caller that switched re-applies its choice on connect."
   [store type]
-  (if (satisfies? protocols/PEncodingSupport store)
-    (protocols/-assoc-compressor store type)
-    (if (= :none (or type :none))
-      store
-      (throw (ex-info (str "konserve: this store does not say which compressors "
-                           "it writes, so it cannot be given " (pr-str type) ".")
-                      {:type :konserve/unsupported-compressor
-                       :compressor type})))))
+  (konserve.utils/assoc-compressor store type))
 
 ;; =============================================================================
 ;; Unified Store Interface (re-exported from konserve.store)
