@@ -87,11 +87,11 @@
   at the next read. zstd-java 0.1.13 had such a bug (replikativ/zstd-java#1)."
   [^bytes frame ^bytes raw]
   (let [^bytes back (try (decompress-all frame)
-                  (catch Exception e
-                    (throw (ex-info "zstd frame failed verification: it does not decompress"
-                                    {:type :konserve/zstd-verification-failed
-                                     :size (alength raw)}
-                                    e))))]
+                         (catch Exception e
+                           (throw (ex-info "zstd frame failed verification: it does not decompress"
+                                           {:type :konserve/zstd-verification-failed
+                                            :size (alength raw)}
+                                           e))))]
     (when-not (Arrays/equals back raw)
       (throw (ex-info "zstd frame failed verification: it decompresses to different bytes"
                       {:type :konserve/zstd-verification-failed
