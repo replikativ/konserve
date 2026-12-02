@@ -12,7 +12,7 @@
                          "libzstd.1.dylib"]
                 :linux ["libzstd.so.1" "libzstd.so"]
                 :windows ["libzstd.dll" "zstd.dll"]}]
- :deps {org.clojure/clojure {:mvn/version "1.11.1"}
+ :deps {org.clojure/clojure {:mvn/version "1.12.7"}
         org.clojure/data.fressian {:mvn/version "1.0.0"} ;; for filestore
         mvxcvi/clj-cbor {:mvn/version "1.1.1"} ;; legacy: serializer byte 2, JVM-only
         org.replikativ/boring {:mvn/version "0.1.42"} ;; serializer byte 3, portable; in-place edit API + container-type path dispatch
@@ -21,12 +21,15 @@
         ;; though serializers.cljc only uses fressian and edn, and konserve is
         ;; compiled into datahike's `dthk` native image, where a reflective call
         ;; works only if it was registered at build time.
-        org.replikativ/incognito {:mvn/version "0.3.71"}
-        org.replikativ/hasch {:mvn/version "0.4.100"}
-        org.replikativ/superv.async {:mvn/version "0.3.54"}
+        org.replikativ/incognito {:mvn/version "0.3.73"}
+        org.replikativ/hasch {:mvn/version "0.4.104"}
+        org.replikativ/superv.async {:mvn/version "0.3.56"}
         ;; Includes the synchronous JVM AEAD APIs used by :aes-gcm.
         org.replikativ/geheimnis {:mvn/version "0.2.40"}
-        org.lz4/lz4-java {:mvn/version "1.8.0"}
+        ;; at.yawk.lz4 is where lz4-java is maintained now (same net.jpountz
+        ;; packages); org.lz4 1.8.0 has CVE-2025-12183 and CVE-2025-66566 and
+        ;; 1.8.1 is only a relocation POM.
+        at.yawk.lz4/lz4-java {:mvn/version "1.15.0"}
         ;; compressor byte 2: pure Java, no native binaries
         org.replikativ/zstd-java {:mvn/version "0.1.16"}
         org.replikativ/logging {:mvn/version "0.1.3"}
@@ -45,7 +48,7 @@
                               org.clojure/tools.cli {:mvn/version "1.0.214"}}
                  :extra-paths ["benchmark/src" "test"]}
            :cljs {:extra-deps {org.clojure/clojurescript {:mvn/version "1.12.145"}
-                               thheller/shadow-cljs {:mvn/version "3.4.11"}}
+                               thheller/shadow-cljs {:mvn/version "3.5.15"}}
                   :extra-paths ["test"]}
            :benchmark {:extra-deps {metasoarous/oz {:mvn/version "2.0.0-alpha5"}
                                     org.clojure/tools.cli {:mvn/version "1.0.214"}}
@@ -55,21 +58,21 @@
                   :extra-deps {io.github.cognitect-labs/test-runner
                                {:git/tag "v0.5.1" :git/sha "dfb30dd"}
                                ;; Jimfs - Google's in-memory NIO filesystem for testing
-                               com.google.jimfs/jimfs {:mvn/version "1.3.0"}}
+                               com.google.jimfs/jimfs {:mvn/version "1.3.2"}}
                   :main-opts ["-m" "cognitect.test-runner"]
                   :exec-fn cognitect.test-runner.api/test}
-           :build  {:deps {io.github.clojure/tools.build          {:mvn/version "0.9.3"}
-                           slipset/deps-deploy                    {:mvn/version "0.2.0"}
+           :build  {:deps {io.github.clojure/tools.build          {:mvn/version "0.10.14"}
+                           slipset/deps-deploy                    {:mvn/version "0.2.5"}
                            io.github.borkdude/gh-release-artifact {:git/sha "b946558225a7839f6a0f644834e838e190dc2262"}
                            babashka/babashka.curl                 {:mvn/version "0.1.2"}
-                           babashka/fs                            {:mvn/version "0.3.17"}
-                           cheshire/cheshire                      {:mvn/version "5.11.0"}}
+                           babashka/fs                            {:mvn/version "0.5.34"}
+                           cheshire/cheshire                      {:mvn/version "6.2.1"}}
                     :ns-default build}
            :format {:extra-deps {cljfmt/cljfmt {:mvn/version "0.9.2"}}
                     :main-opts ["-m" "cljfmt.main" "check"]}
            :ffix {:extra-deps {cljfmt/cljfmt {:mvn/version "0.9.2"}}
                   :main-opts ["-m" "cljfmt.main" "fix"]}
-           :lint {:replace-deps {clj-kondo/clj-kondo {:mvn/version "2023.10.20"}}
+           :lint {:replace-deps {clj-kondo/clj-kondo {:mvn/version "2026.12.01"}}
                   :main-opts ["-m" "clj-kondo.main" "--lint" "src"]}
-           :outdated {:extra-deps {com.github.liquidz/antq {:mvn/version "2.2.983"}}
+           :outdated {:extra-deps {com.github.liquidz/antq {:mvn/version "2.11.1276"}}
                       :main-opts ["-m" "antq.core"]}}}

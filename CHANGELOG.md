@@ -5,6 +5,16 @@ All notable, user-visible changes to konserve are documented here.
 ## Unreleased
 
 ### Changed
+- **lz4-java moves to `at.yawk.lz4/lz4-java` 1.15.0** (from
+  `org.lz4/lz4-java` 1.8.0), where lz4-java is maintained now. 1.8.0 has
+  CVE-2025-12183, CVE-2025-66566 and later advisories, one of them in
+  `LZ4FrameInputStream`, which reads every `:lz4` value; the fixed releases
+  exist only under the new coordinate (`org.lz4` 1.8.1 is a relocation POM).
+  The `net.jpountz.lz4` packages and the LZ4 frame format are unchanged, and
+  values written with 1.8.0 read back (tested against bytes 1.8.0 wrote). It
+  still targets Java 7. A consumer that excludes or pins `org.lz4/lz4-java`
+  should switch the coordinate, or both jars end up on the classpath.
+- clojure 1.12.7, hasch 0.4.104, superv.async 0.3.56.
 - **boring 0.1.42** (from 0.1.35). The JVM codec writes the same bytes; the
   releases in between bring boring to Jolt. Boring stores written on Jolt now
   hold every value type the JVM writes, doubles included, with the JVM's

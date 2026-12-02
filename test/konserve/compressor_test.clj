@@ -5,7 +5,8 @@
   the compressor id lives in every blob header, and LZ4 byte 1 must keep
   meaning exactly what it meant before its writer switched to the high
   compressor."
-  (:require [clojure.java.io :as io]
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
             [clojure.test :refer [deftest testing is]]
             [konserve.compressor :as c]
             [konserve.core :as k]
@@ -82,6 +83,20 @@
         (is (= "x" (p/-deserialize (c/lz4-compressor (ser/fressian-serializer))
                                    (atom {})
                                    (ByteArrayInputStream. via-konserve))))))))
+
+(deftest lz4-reads-blobs-written-by-lz4-java-1-8-0
+  (testing "konserve moved from org.lz4/lz4-java 1.8.0 to at.yawk.lz4/lz4-java.
+            These bytes were written through konserve's LZ4 compressor and the
+            Fressian serializer on konserve 0.9.414, i.e. by lz4-java 1.8.0
+            (one frame block, and several), and must keep reading."
+    (let [fixture (edn/read-string (slurp (io/resource "konserve/fixtures/lz4_java_1_8_0.edn")))
+          read-back (fn [k]
+                      (p/-deserialize (c/lz4-compressor (ser/fressian-serializer))
+                                      (atom {})
+                                      (ByteArrayInputStream.
+                                       (.decode (Base64/getDecoder) ^String (get fixture k)))))]
+      (is (= payload (read-back :maps)))
+      (is (= (apply str (repeat 20000 "repeated-chunk ")) (read-back :multi-block))))))
 
 (deftest zstd-is-always-available-on-the-jvm
   (testing "zstd-java is a regular dependency, required statically -- so it
