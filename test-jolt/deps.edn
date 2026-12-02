@@ -7,4 +7,6 @@
                           :git/sha "8eaae9fa8965f6b2689604d6be3b0ad436bbfb33"}
         jolt-lang/fressian {:git/url "https://github.com/jolt-lang/jolt-fressian"
                             :git/sha "2cae99751bd6a0a2e32dd54e9af8f5c93cef0519"}}
- :aliases {:test {:main-opts ["-m" "memory-test"]}}}
+ :aliases {:test {:main-opts ["-m" "memory-test"]}
+           ;; compressor byte 2 through the system libzstd
+           :zstd {:main-opts ["-m" "zstd-test"]}}}
