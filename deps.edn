@@ -21,7 +21,7 @@
         ;; though serializers.cljc only uses fressian and edn, and konserve is
         ;; compiled into datahike's `dthk` native image, where a reflective call
         ;; works only if it was registered at build time.
-        org.replikativ/incognito {:mvn/version "0.3.71"}
+        org.replikativ/incognito {:mvn/version "0.3.73"}
         org.replikativ/hasch {:mvn/version "0.4.104"}
         org.replikativ/superv.async {:mvn/version "0.3.56"}
         ;; Includes the synchronous JVM AEAD APIs used by :aes-gcm.
