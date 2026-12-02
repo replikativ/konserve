@@ -6,14 +6,15 @@ All notable, user-visible changes to konserve are documented here.
 
 ### Changed
 - **boring 0.1.42** (from 0.1.35). The JVM codec writes the same bytes; the
-  releases in between bring boring to Jolt.
+  releases in between bring boring to Jolt. Boring stores written on Jolt now
+  hold every value type the JVM writes, doubles included, with the JVM's
+  bytes, limits and error types.
 - **On Jolt, stores report `:zstd` where libzstd loads.**
   `available-compressors`, and so `supported-compressors` of a store, now
   probes libzstd on Jolt instead of answering without it, so a library
   choosing a compressor for new data can choose zstd there too.
 
 ### Added
-- **`:zstd` works on every platform.** On the JVM,
 - **Ask a store which compressors it writes, and switch the one it writes new
   values with.** `konserve.core/supported-compressors` returns the compressor
   types a connected store can write on this platform (`:none` included), and
@@ -26,7 +27,7 @@ All notable, user-visible changes to konserve are documented here.
   should read as "writes uncompressed". This lets a library choose a
   compressor for new data only where it applies, instead of keeping a list of
   backends.
-- **`:zstd` works everywhere, with no native dependency.** On the JVM,
+- **`:zstd` works on every platform.** On the JVM,
   compressor byte 2 now uses the pure-Java
   [zstd-java](https://github.com/replikativ/zstd-java), a regular dependency,
   so it no longer needs `com.github.luben/zstd-jni` and works in GraalVM native
