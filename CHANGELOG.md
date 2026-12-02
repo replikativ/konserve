@@ -4,6 +4,14 @@ All notable, user-visible changes to konserve are documented here.
 
 ## Unreleased
 
+### Changed
+- **boring 0.1.42** (from 0.1.35). The JVM codec writes the same bytes; the
+  releases in between bring boring to Jolt.
+- **On Jolt, stores report `:zstd` where libzstd loads.**
+  `available-compressors`, and so `supported-compressors` of a store, now
+  probes libzstd on Jolt instead of answering without it, so a library
+  choosing a compressor for new data can choose zstd there too.
+
 ### Added
 - **`:zstd` works on every platform.** On the JVM,
 - **Ask a store which compressors it writes, and switch the one it writes new
