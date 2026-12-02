@@ -16,7 +16,7 @@
         org.replikativ/geheimnis {:mvn/version "0.2.40"}
         org.lz4/lz4-java {:mvn/version "1.8.0"}
         ;; compressor byte 2: pure Java, no native binaries
-        org.replikativ/zstd-java {:mvn/version "0.1.14"}
+        org.replikativ/zstd-java {:mvn/version "0.1.15"}
         org.replikativ/logging {:mvn/version "0.1.3"}
         ;; cljs
         com.github.pkpkpk/cljs-node-io {:mvn/version "2.0.339"}
