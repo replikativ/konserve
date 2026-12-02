@@ -175,6 +175,16 @@
 (def compressor->byte
   (invert-map byte->compressor))
 
+(defn available-compressors
+  "The compressor types that work here, `:none` included. LZ4 follows the id
+  table, which holds the unsupported stub in ClojureScript and in a native
+  image; Jolt has neither LZ4 nor, yet, zstd. A function rather than a value so a platform can probe at run time
+  (on Jolt, zstd will depend on whether the system libzstd loads)."
+  []
+  (cond-> #{:none}
+    #?(:jolt false :default (not= unsupported-lz4-compressor (byte->compressor 1))) (conj :lz4)
+    #?(:jolt false :default true) (conj :zstd)))
+
 (defn get-compressor [type]
   (case type
     :lz4 #?(:clj lz4-compressor

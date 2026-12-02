@@ -6,6 +6,19 @@ All notable, user-visible changes to konserve are documented here.
 
 ### Added
 - **`:zstd` works on every platform.** On the JVM,
+- **Ask a store which compressors it writes, and switch the one it writes new
+  values with.** `konserve.core/supported-compressors` returns the compressor
+  types a connected store can write on this platform (`:none` included), and
+  `konserve.core/assoc-compressor` returns the store writing new values with
+  another one; values already written keep theirs, since the compressor is
+  recorded per value. Every backend built on `DefaultStore` answers without
+  declaring anything. The memory store answers `#{:none}`, a tiered store
+  answers for its backend, and a backend with its own encoding that does not
+  implement `konserve.protocols/PEncodingSupport` answers nil, which callers
+  should read as "writes uncompressed". This lets a library choose a
+  compressor for new data only where it applies, instead of keeping a list of
+  backends.
+- **`:zstd` works everywhere, with no native dependency.** On the JVM,
   compressor byte 2 now uses the pure-Java
   [zstd-java](https://github.com/replikativ/zstd-java), a regular dependency,
   so it no longer needs `com.github.luben/zstd-jni` and works in GraalVM native

@@ -126,6 +126,27 @@
     (clojure.core/keys kvs)
     (clojure.core/map first kvs)))
 
+(defn supported-compressors
+  "The compressor types `store` can write on this platform, `:none` included,
+  or nil when it does not say: a backend that bypasses `DefaultStore` without
+  implementing `PEncodingSupport`. Treat nil as \"writes uncompressed\"."
+  [store]
+  (when (satisfies? protocols/PEncodingSupport store)
+    (protocols/-supported-compressors store)))
+
+(defn assoc-compressor
+  "See `konserve.core/assoc-compressor`. A store that does not implement
+  `PEncodingSupport` takes `:none` (it is returned as is) and refuses the rest."
+  [store type]
+  (if (satisfies? protocols/PEncodingSupport store)
+    (protocols/-assoc-compressor store type)
+    (if (= :none (or type :none))
+      store
+      (throw (ex-info (str "konserve: this store does not say which compressors "
+                           "it writes, so it cannot be given " (pr-str type) ".")
+                      {:type :konserve/unsupported-compressor
+                       :compressor type})))))
+
 (defn multi-key-capable?
   "Checks whether the store supports multi-key operations.
 
