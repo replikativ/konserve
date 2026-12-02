@@ -2,8 +2,8 @@
 # zstd (compressor byte 2) and AES stores across Jolt, the JVM and Node: the
 # JVM and Node read what Jolt wrote, and Jolt reads what they wrote. Jolt's
 # zstd frames come from libzstd and differ in their bytes from zstd-java's, so
-# nothing here diffs files. Node has no synchronous AEAD and checks zstd alone. Needs libzstd for Jolt, the
-# Clojure CLI, Node and `npm ci`.
+# nothing here diffs files. Node has no synchronous AEAD and checks zstd alone.
+# Needs libzstd for Jolt, the Clojure CLI, Node and `npm ci`.
 set -eu
 cd "$(dirname "$0")/.."
 out=$(mktemp -d)
