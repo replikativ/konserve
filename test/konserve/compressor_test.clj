@@ -147,6 +147,44 @@
       (is (contains? #{::rejected (vec (range 100000))}
                      (try (zstd-read frame) (catch Exception _ ::rejected)))))))
 
+(defn- stale-huffman-input
+  "Three 128 KiB blocks on which zstd-java 0.1.13 (and aircompressor 3.16) wrote
+  a frame no decoder accepts: block 1 builds a Huffman table but is stored raw,
+  block 3 then reused that table. Generated with mulberry32, seed 7, as in
+  zstd-java's compat test (replikativ/zstd-java#1)."
+  ^bytes []
+  (let [s (atom (int 7))
+        imul (fn [a b] (unchecked-int (unchecked-multiply (long a) (long b))))
+        u>>> (fn [x n] (unchecked-int (unsigned-bit-shift-right (bit-and (long x) 0xffffffff) n)))
+        rand (fn []
+               (let [s' (swap! s #(unchecked-int (+ (long %) 0x6d2b79f5)))
+                     t (imul (bit-xor s' (u>>> s' 15)) (bit-or 1 s'))
+                     t (bit-xor (unchecked-int (+ t (imul (bit-xor t (u>>> t 7)) (bit-or 61 t)))) t)]
+                 (/ (double (bit-and (bit-xor t (u>>> t 14)) 0xffffffff)) 4294967296.0)))
+        block 131072
+        b (byte-array (* 3 block))]
+    (dotimes [i block]
+      (aset b i (unchecked-byte (if (< (rand) 0.15961) (long (Math/floor (* (rand) 16))) (long (Math/floor (* (rand) 256)))))))
+    (dotimes [i 600]
+      (aset b (+ (* 2 block) i) (unchecked-byte (long (Math/floor (* (Math/pow (rand) 3) 256))))))
+    b))
+
+(def ^:private raw-bytes-serializer
+  ;; writes a byte array as it is, so the compressor sees exactly these bytes
+  (reify p/PStoreSerializer
+    (-serialize [_ out _ v] (.write ^java.io.OutputStream out ^bytes v))
+    (-deserialize [_ _ in] (.readAllBytes ^java.io.InputStream in))))
+
+(deftest zstd-writes-decodable-frames-for-large-values
+  (testing "values over 256 KiB with a nearly incompressible block: zstd-java
+            0.1.13 wrote an undecodable frame for this input (data loss);
+            0.1.14 discards the table of a block it stores raw"
+    (let [b (stale-huffman-input)
+          c (c/zstd-compressor raw-bytes-serializer)
+          baos (ByteArrayOutputStream.)]
+      (p/-serialize c baos (atom {}) b)
+      (is (java.util.Arrays/equals b ^bytes (p/-deserialize c (atom {}) (ByteArrayInputStream. (.toByteArray baos))))))))
+
 (deftest zstd-frames-declare-size-and-checksum
   (testing "a frame now carries its content size, so readers decompress it in
             one call, and an XXH64 checksum, so corruption is detected"
