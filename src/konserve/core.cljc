@@ -1232,6 +1232,31 @@
   [store serializers]
   (-assoc-serializers store serializers))
 
+(defn supported-compressors
+  "The compressor types `store` can write on this platform, `:none` included,
+  or nil when the store does not say. Every store built on konserve's
+  `DefaultStore` answers; a backend with its own encoding answers only if it
+  implements `konserve.protocols/PEncodingSupport`. Treat nil as \"writes
+  uncompressed\". Ask before choosing a compressor for new data, e.g.
+  `(contains? (supported-compressors store) :zstd)`."
+  [store]
+  (konserve.utils/supported-compressors store))
+
+(defn assoc-compressor
+  "`store`, writing new values with compressor `type` (`:lz4`, `:zstd` or
+  `:none`), taking effect immediately. Values already written keep theirs: the
+  compressor is recorded per value, so a store can hold both. Throws
+  `:konserve/unsupported-compressor` when the store cannot write `type`."
+  [store type]
+  (if (satisfies? protocols/PEncodingSupport store)
+    (protocols/-assoc-compressor store type)
+    (if (= :none (or type :none))
+      store
+      (throw (ex-info (str "konserve: this store does not say which compressors "
+                           "it writes, so it cannot be given " (pr-str type) ".")
+                      {:type :konserve/unsupported-compressor
+                       :compressor type})))))
+
 ;; =============================================================================
 ;; Unified Store Interface (re-exported from konserve.store)
 ;; =============================================================================

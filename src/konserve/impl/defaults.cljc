@@ -6,13 +6,14 @@
    [hasch.core :refer [uuid]]
    [konserve.metrics :as metrics]
    [konserve.serializers :refer [key->serializer]]
-   [konserve.compressor :refer [get-compressor null-compressor]]
+   [konserve.compressor :refer [available-compressors get-compressor null-compressor]]
    [konserve.encryptor :refer [associated-data encrypting? get-encryptor null-encryptor
                                assert-readable! validate-policy!]]
    [konserve.protocols :as protocols :refer [PEDNKeyValueStore
                                              PBinaryKeyValueStore
                                              -serialize -deserialize -encrypt -decrypt
                                              PAssocSerializers
+                                             PEncodingSupport
                                              PKeyIterable
                                              PMultiKeySupport PConditionalWrite
                                              PMultiKeyEDNValueStore
@@ -1184,6 +1185,23 @@
   PAssocSerializers
   (-assoc-serializers [this serializers]
     (assoc this :serializers serializers))
+
+  PEncodingSupport
+  (-supported-compressors [_] available-compressors)
+  (-assoc-compressor [this type]
+    (let [type (or type :none)]
+      (when-not (contains? available-compressors type)
+        (throw (ex-info (str "konserve: compressor " (pr-str type)
+                             " is not available here. Available: "
+                             (pr-str (vec (sort available-compressors))) ".")
+                        {:type :konserve/unsupported-compressor
+                         :compressor type})))
+      (let [c (when-not (= :none type) {:type type})]
+        (assoc this
+               :compressor (get-compressor type)
+               :config (-> config
+                           (assoc :compressor c)
+                           (assoc-in [:encoding :compressor] c))))))
 
   PKeyIterable
   (-keys [this opts]

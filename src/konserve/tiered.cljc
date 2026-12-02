@@ -9,11 +9,11 @@
             [konserve.protocols :as protocols :refer [PConditionalWrite -conditional-write-domain -revision
                                                       -exists? -get-meta -get-in -assoc-in
                                                       -update-in -dissoc -bget -bassoc
-                                                      -keys -multi-get -multi-assoc -multi-dissoc -assoc-serializers
+                                                      -keys -multi-get -multi-assoc -multi-dissoc -assoc-serializers -assoc-compressor
                                                       PEDNKeyValueStore PBinaryKeyValueStore
-                                                      PKeyIterable PAssocSerializers PMultiKeySupport
+                                                      PKeyIterable PAssocSerializers PEncodingSupport PMultiKeySupport
                                                       PMultiKeyEDNValueStore]]
-            [konserve.utils :refer [meta-update multi-key-capable? kv-keys invoke-write-hooks! #?(:clj async+sync) *default-sync-translation*]
+            [konserve.utils :refer [meta-update multi-key-capable? supported-compressors kv-keys invoke-write-hooks! #?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             [superv.async :refer [go-try- <?-]]
             [replikativ.logging :as log]))
@@ -869,6 +869,23 @@
     (clojure.core/assoc this
                         :frontend-store (-assoc-serializers (:frontend-store this) serializers)
                         :backend-store  (-assoc-serializers (:backend-store  this) serializers)))
+
+  ;; What the backend writes is what is stored; the frontend is a cache. It
+  ;; takes the compressor too when it can (a DefaultStore frontend), and keeps
+  ;; its own otherwise (a memory frontend keeps values as they are).
+  PEncodingSupport
+  (-supported-compressors [_] (supported-compressors backend-store))
+  (-assoc-compressor [this type]
+    (when-not (contains? (supported-compressors backend-store) (or type :none))
+      (throw (ex-info (str "konserve: the tiered store's backend cannot write "
+                           "compressor " (pr-str type) ".")
+                      {:type :konserve/unsupported-compressor
+                       :compressor type})))
+    (clojure.core/assoc this
+                        :backend-store (-assoc-compressor backend-store type)
+                        :frontend-store (if (contains? (supported-compressors frontend-store) (or type :none))
+                                          (-assoc-compressor frontend-store type)
+                                          frontend-store)))
 
   PKeyIterable
   (-keys [_this opts]

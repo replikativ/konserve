@@ -175,6 +175,12 @@
 (def compressor->byte
   (invert-map byte->compressor))
 
+(def available-compressors
+  "The compressor types that work on this platform, `:none` included."
+  #?(:jolt #{:none}
+     :clj (if (native-image-build?) #{:none :zstd} #{:none :lz4 :zstd})
+     :cljs #{:none :zstd}))
+
 (defn get-compressor [type]
   (case type
     :lz4 #?(:clj lz4-compressor
