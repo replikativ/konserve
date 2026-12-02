@@ -1,1 +1,1 @@
-{:npm-deps {"@replikativ/zstd" "^0.1.1"}}
+{:npm-deps {"@replikativ/zstd" "^0.1.2"}}

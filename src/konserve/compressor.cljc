@@ -4,7 +4,8 @@
             ;; Jolt reads :clj branches but has no Java classes, so it skips
             ;; the JVM compressor; :jolt has to come first.
             #?@(:jolt [] :clj [[konserve.compressor.zstd :as zstd-jvm]])
-            #?(:cljs ["@replikativ/zstd" :as zstd]))
+            #?(:cljs ["@replikativ/zstd" :as zstd])
+            #?(:cljs ["@replikativ/zstd/compress" :as zstd-compress]))
   #?(:clj (:import [net.jpountz.lz4 LZ4FrameOutputStream LZ4FrameInputStream])))
 
 (defrecord NullCompressor [serializer]
@@ -78,43 +79,32 @@
 (defn unsupported-zstd-compressor [serializer]
   (UnsupportedZstdCompressor. serializer))
 
+(def ^:dynamic *verify-zstd-writes*
+  "Whether a zstd frame is decompressed and compared with its input right after
+  it is written, before the blob is stored (default true). A compressor bug
+  that writes an undecodable or wrong frame then fails the write, with the
+  previous value still in place, instead of losing data at the next read.
+  zstd-java 0.1.13 had such a bug. It costs one decompression per zstd write,
+  roughly a third to a half of the compression time. Change it process-wide
+  with alter-var-root; a binding does not reach konserve's asynchronous write
+  path."
+  true)
+
 #?(:cljs
-   (defn- stored-zstd-frame
-     "A standard zstd frame holding `data` uncompressed: raw blocks of at most
-     128 KiB, the content size and an XXH64 checksum. @replikativ/zstd only
-     decompresses, so ClojureScript writes byte-2 blobs this way. They stay
-     byte 2 -- the header remains true -- and every zstd decoder reads them."
-     [^js data]
-     (let [n (.-length data)
-           ;; single-segment frame: the content size replaces the window size
-           [fcf fcs-len] (cond (< n 256) [0 1] (< n 65792) [1 2]
-                               (< n 4294967296) [2 4] :else [3 8])
-           head (+ 5 fcs-len)
-           blocks (max 1 (js/Math.ceil (/ n 131072)))
-           out (js/Uint8Array. (+ head (* 3 blocks) n 4))
-           dv (js/DataView. (.-buffer out))]
-       (.setUint32 dv 0 0xFD2FB528 true)
-       ;; frame header descriptor: content size flag, single segment, checksum
-       (aset out 4 (bit-or (bit-shift-left fcf 6) 0x20 0x04))
-       (case fcf
-         0 (aset out 5 n)
-         1 (.setUint16 dv 5 (- n 256) true)
-         2 (.setUint32 dv 5 n true)
-         3 (do (.setUint32 dv 5 (mod n 4294967296) true)
-               (.setUint32 dv 9 (js/Math.floor (/ n 4294967296)) true)))
-       (loop [i 0 p head]
-         (let [len (min 131072 (- n i))
-               last? (>= (+ i len) n)
-               ;; block header: last flag, type 0 (raw), size
-               h (bit-or (if last? 1 0) (bit-shift-left len 3))]
-           (aset out p (bit-and h 255))
-           (aset out (+ p 1) (bit-and (unsigned-bit-shift-right h 8) 255))
-           (aset out (+ p 2) (unsigned-bit-shift-right h 16))
-           (.set out (.subarray data i (+ i len)) (+ p 3))
-           (if last?
-             (.setUint32 dv (+ p 3 len) (zstd/xxh64lo data 0 n) true)
-             (recur (+ i len) (+ p 3 len)))))
-       out)))
+   (defn- verify-zstd-frame! [^js frame ^js raw]
+     (let [back (try (zstd/decompress frame)
+                     (catch :default e
+                       (throw (ex-info "zstd frame failed verification: it does not decompress"
+                                       {:type :konserve/zstd-verification-failed
+                                        :size (.-length raw)}
+                                       e))))
+           n (.-length raw)]
+       (when-not (and (== n (.-length back))
+                      (loop [i 0]
+                        (or (== i n)
+                            (and (== (aget back i) (aget raw i)) (recur (inc i))))))
+         (throw (ex-info "zstd frame failed verification: it decompresses to different bytes"
+                         {:type :konserve/zstd-verification-failed :size n}))))))
 
 #?(:cljs
    (defrecord ZstdCompressor [serializer]
@@ -124,16 +114,18 @@
      (-serialize [_ _bytes write-handlers val]
        (let [raw (-serialize serializer nil write-handlers val)]
          (if (instance? js/Uint8Array raw)
-           (stored-zstd-frame raw)
+           (let [frame (zstd-compress/compress raw)]
+             (when *verify-zstd-writes* (verify-zstd-frame! frame raw))
+             frame)
            (throw (ex-info "the zstd compressor needs a serializer that produces bytes"
                            {:type :konserve/unsupported-compressor :compressor :zstd
                             :serializer (type serializer)})))))))
 
 (defn zstd-compressor
-  "A zstd compressor (byte 2). On the JVM it compresses with zstd-java. In
-  ClojureScript it reads any zstd frame with @replikativ/zstd and writes
-  uncompressed zstd frames; it does not compress there. On Jolt it throws a
-  typed error when used."
+  "A zstd compressor (byte 2). On the JVM it uses zstd-java, in ClojureScript
+  the npm package replikativ/zstd, a port of zstd-java's compressor that
+  writes the same frames. Frames are verified after writing unless *verify-zstd-writes* is
+  false. On Jolt it throws a typed error when used."
   [serializer]
   #?(:jolt (unsupported-zstd-compressor serializer)
      :clj (zstd-jvm/zstd-compressor serializer)

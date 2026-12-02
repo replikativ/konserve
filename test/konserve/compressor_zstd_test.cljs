@@ -2,6 +2,8 @@
   "Compressor byte 2 in ClojureScript: reading what the JVM writes, and writing
   frames every zstd decoder reads."
   (:require [cljs.test :refer [deftest is testing]]
+            ["@replikativ/zstd" :as zstd]
+            ["@replikativ/zstd/compress" :as zstd-compress]
             [konserve.compressor :as c]
             [konserve.protocols :as p]
             [konserve.serializers :as ser]))
@@ -56,18 +58,24 @@
       (aset frame i (bit-xor (aget frame i) 0x55))
       (is (thrown? js/Error (p/-deserialize (compressor) (atom {}) frame))))))
 
-(def cljs-frame
-  ;; what this writer produces for {:written-by "clojurescript" :n (vec (range 20))};
-  ;; konserve.compressor-test reads the same bytes on the JVM
-  "KLUv/SRBCQIAwOjK983jCndyaXR0ZW4tYnnjDWNsb2p1cmVzY3JpcHTK983bbu/ecHZlYwIUAAECAwQFBgcICQoLDA0ODxAREhNRzbQu")
+(defn- base64 [^js b]
+  (js/btoa (apply str (map #(js/String.fromCharCode %) (js/Array.from b)))))
 
-(deftest the-written-frame-is-pinned
-  (testing "the writer's bytes are fixed, so the JVM test reading them tests
-            what ClojureScript really writes"
-    (is (= cljs-frame
-           (js/btoa (apply str (map #(js/String.fromCharCode %)
-                                    (js/Array.from (p/-serialize (compressor) nil (atom {})
-                                                                 {:written-by "clojurescript" :n (vec (range 20))})))))))))
+(deftest writes-the-frames-the-jvm-writes
+  (testing "@replikativ/zstd's compressor is a port of zstd-java's: the same
+            bytes give the same frame on both platforms"
+    (let [jvm-frame (unbase64 zstd-java-frame)
+          content (zstd/decompress jvm-frame)]
+      (is (= zstd-java-frame (base64 (zstd-compress/compress content)))))))
+
+(deftest compresses-and-verifies
+  (testing "ClojureScript writes compressed frames, verified by default"
+    (is (true? c/*verify-zstd-writes*))
+    (let [v (vec (repeat 2000 {:a 1 :b "konserve"}))
+          raw (p/-serialize (ser/fressian-serializer) nil (atom {}) v)
+          frame (p/-serialize (compressor) nil (atom {}) v)]
+      (is (< (.-length frame) (/ (.-length raw) 10)) "actually compressed")
+      (is (= v (p/-deserialize (compressor) (atom {}) frame))))))
 
 (defn- bytes-serializer
   "Serializes a length n to n bytes, so frames of exact sizes can be written."

@@ -106,9 +106,9 @@
              (p/-deserialize (c/zstd-compressor (ser/fressian-serializer)) (atom {})
                              (ByteArrayInputStream. frame)))))))
 
-(deftest zstd-reads-frames-written-by-clojurescript
-  (testing "ClojureScript writes uncompressed zstd frames (raw blocks) with a
-            checksum; these bytes are pinned in konserve.compressor-zstd-test"
+(deftest zstd-reads-raw-block-frames
+  (testing "a frame of uncompressed (raw) blocks with a checksum, as other zstd
+            writers produce for incompressible data"
     (let [frame (.decode (Base64/getDecoder)
                          "KLUv/SRBCQIAwOjK983jCndyaXR0ZW4tYnnjDWNsb2p1cmVzY3JpcHTK983bbu/ecHZlYwIUAAECAwQFBgcICQoLDA0ODxAREhNRzbQu")]
       (is (= {:written-by "clojurescript" :n (vec (range 20))}
@@ -184,6 +184,22 @@
           baos (ByteArrayOutputStream.)]
       (p/-serialize c baos (atom {}) b)
       (is (java.util.Arrays/equals b ^bytes (p/-deserialize c (atom {}) (ByteArrayInputStream. (.toByteArray baos))))))))
+
+(deftest zstd-writes-are-verified
+  (testing "a frame that does not decompress to what was compressed fails the
+            write, so a compressor bug cannot lose data silently; the switch
+            turns it off"
+    (is (true? c/*verify-zstd-writes*) "on by default")
+    (let [write #(let [baos (ByteArrayOutputStream.)]
+                   (p/-serialize (c/zstd-compressor (ser/fressian-serializer)) baos (atom {}) {:a 1})
+                   (.toByteArray baos))]
+      (with-redefs [konserve.compressor.zstd/decompress-all (fn [_] (byte-array 3))]
+        (let [e (try (write) nil (catch clojure.lang.ExceptionInfo e e))]
+          (is (= :konserve/zstd-verification-failed (:type (ex-data e)))))
+        (alter-var-root #'c/*verify-zstd-writes* (constantly false))
+        (try
+          (is (pos? (alength ^bytes (write))) "off: written without the check")
+          (finally (alter-var-root #'c/*verify-zstd-writes* (constantly true))))))))
 
 (deftest zstd-frames-declare-size-and-checksum
   (testing "a frame now carries its content size, so readers decompress it in

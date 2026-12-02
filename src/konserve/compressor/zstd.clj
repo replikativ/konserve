@@ -26,7 +26,16 @@
   (:require [konserve.protocols :refer [PStoreSerializer -serialize -deserialize]])
   (:import [org.replikativ.zstd ZstdJavaCompressor ZstdJavaDecompressor ZstdJavaInputStream]
            [java.io ByteArrayInputStream ByteArrayOutputStream InputStream OutputStream]
+           [java.util Arrays]
            [java.util.concurrent ArrayBlockingQueue]))
+
+(defn- verify-writes?
+  "konserve.compressor/*verify-zstd-writes*, looked up rather than required:
+  konserve.compressor requires this namespace. True when it is not loaded."
+  []
+  (if-let [v (resolve 'konserve.compressor/*verify-zstd-writes*)]
+    (boolean @v)
+    true))
 
 (def ^:private ^ZstdJavaCompressor compressor
   ;; thread-safe: it pools its contexts
@@ -63,6 +72,31 @@
               (catch RuntimeException _ nil)))))
       (finally (.offer decompressors d)))))
 
+(defn- decompress-all
+  "The content of the zstd data in `in`: one call where that applies,
+  otherwise through the stream decoder."
+  ^bytes [^bytes in]
+  (or (decompress in)
+      (with-open [s (ZstdJavaInputStream. (ByteArrayInputStream. in))]
+        (.readAllBytes s))))
+
+(defn- verify-frame!
+  "Decompress the frame just written and compare it with what was compressed.
+  A compressor bug that writes an undecodable or wrong frame then fails the
+  write, while the previous value is still in place, instead of losing data
+  at the next read. zstd-java 0.1.13 had such a bug (replikativ/zstd-java#1)."
+  [^bytes frame ^bytes raw]
+  (let [back (try (decompress-all frame)
+                  (catch Exception e
+                    (throw (ex-info "zstd frame failed verification: it does not decompress"
+                                    {:type :konserve/zstd-verification-failed
+                                     :size (alength raw)}
+                                    e))))]
+    (when-not (Arrays/equals back raw)
+      (throw (ex-info "zstd frame failed verification: it decompresses to different bytes"
+                      {:type :konserve/zstd-verification-failed
+                       :size (alength raw)})))))
+
 (defrecord ZstdCompressor [serializer]
   PStoreSerializer
   (-deserialize [_ read-handlers bytes]
@@ -77,6 +111,8 @@
           raw (.toByteArray bos)
           out (byte-array (.maxCompressedLength compressor (alength raw)))
           n (.compress compressor raw 0 (alength raw) out 0 (alength out))]
+      (when (verify-writes?)
+        (verify-frame! (Arrays/copyOf out n) raw))
       (.write ^OutputStream bytes out 0 n))))
 
 (defn zstd-compressor

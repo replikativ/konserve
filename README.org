@@ -548,11 +548,13 @@ used by all current backends except lmdb and memory.
 *Compression:*
 - =:lz4= — fast, JVM only. Compressor byte 1.
 - =:zstd= — smaller. Compressor byte 2, standard zstd frames with their content
-  size and a checksum. On the JVM it compresses with the pure-Java
-  [[https://github.com/replikativ/zstd-java][zstd-java]], a regular dependency.
-  ClojureScript reads byte-2 blobs with
-  [[https://github.com/replikativ/zstd-js][@replikativ/zstd]] and writes them as
-  uncompressed zstd frames: it does not compress, but its blobs stay valid zstd.
+  size and a checksum. The JVM compresses with the pure-Java
+  [[https://github.com/replikativ/zstd-java][zstd-java]], a regular dependency;
+  ClojureScript with [[https://github.com/replikativ/zstd-js][@replikativ/zstd]],
+  a port of it that writes the same frames. Each frame is decompressed and
+  checked against its input before the blob is stored; set
+  =konserve.compressor/*verify-zstd-writes*= to false (with =alter-var-root=)
+  to skip that.
 
 On one 512-datom blob, zstd at its default level 3 was both **23x faster than
 LZ4-HC and roughly half the size** (69 us -> 2507 B against 1602 us -> 4767 B),
