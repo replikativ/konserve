@@ -55,3 +55,42 @@
           i (quot (.-length frame) 2)]
       (aset frame i (bit-xor (aget frame i) 0x55))
       (is (thrown? js/Error (p/-deserialize (compressor) (atom {}) frame))))))
+
+(def cljs-frame
+  ;; what this writer produces for {:written-by "clojurescript" :n (vec (range 20))};
+  ;; konserve.compressor-test reads the same bytes on the JVM
+  "KLUv/SRBCQIAwOjK983jCndyaXR0ZW4tYnnjDWNsb2p1cmVzY3JpcHTK983bbu/ecHZlYwIUAAECAwQFBgcICQoLDA0ODxAREhNRzbQu")
+
+(deftest the-written-frame-is-pinned
+  (testing "the writer's bytes are fixed, so the JVM test reading them tests
+            what ClojureScript really writes"
+    (is (= cljs-frame
+           (js/btoa (apply str (map #(js/String.fromCharCode %)
+                                    (js/Array.from (p/-serialize (compressor) nil (atom {})
+                                                                 {:written-by "clojurescript" :n (vec (range 20))})))))))))
+
+(defn- bytes-serializer
+  "Serializes a length n to n bytes, so frames of exact sizes can be written."
+  []
+  (reify p/PStoreSerializer
+    (-serialize [_ _ _ n] (let [b (js/Uint8Array. n)] (dotimes [i n] (aset b i (mod (* i 7) 251))) b))
+    (-deserialize [_ _ bytes] (.-length bytes))))
+
+(deftest exact-frame-sizes
+  (testing "the content-size field widths and the block boundary, at the frame
+            itself rather than through a serializer's few bytes of framing"
+    (doseq [n [0 1 255 256 65791 65792 131071 131072 131073 262144]]
+      (let [c (c/zstd-compressor (bytes-serializer))
+            frame (p/-serialize c nil (atom {}) n)]
+        (is (= n (p/-deserialize c (atom {}) frame)) (str n " bytes"))
+        (when reference-zstd
+          (is (= n (.-length (.zstdDecompressSync reference-zstd frame)))
+              (str n " bytes: the reference library reads the frame")))))))
+
+(deftest needs-a-byte-serializer
+  (testing "a serializer producing strings cannot be framed; that is a typed
+            error, not a TypeError"
+    (let [e (try (p/-serialize (c/zstd-compressor (ser/string-serializer)) nil (atom {}) {:a 1})
+                 nil
+                 (catch :default e e))]
+      (is (= :konserve/unsupported-compressor (:type (ex-data e)))))))

@@ -106,6 +106,47 @@
              (p/-deserialize (c/zstd-compressor (ser/fressian-serializer)) (atom {})
                              (ByteArrayInputStream. frame)))))))
 
+(deftest zstd-reads-frames-written-by-clojurescript
+  (testing "ClojureScript writes uncompressed zstd frames (raw blocks) with a
+            checksum; these bytes are pinned in konserve.compressor-zstd-test"
+    (let [frame (.decode (Base64/getDecoder)
+                         "KLUv/SRBCQIAwOjK983jCndyaXR0ZW4tYnnjDWNsb2p1cmVzY3JpcHTK983bbu/ecHZlYwIUAAECAwQFBgcICQoLDA0ODxAREhNRzbQu")]
+      (is (= {:written-by "clojurescript" :n (vec (range 20))}
+             (p/-deserialize (c/zstd-compressor (ser/fressian-serializer)) (atom {})
+                             (ByteArrayInputStream. frame)))))))
+
+(defn- zstd-frame [v]
+  (let [baos (ByteArrayOutputStream.)]
+    (p/-serialize (c/zstd-compressor (ser/fressian-serializer)) baos (atom {}) v)
+    (.toByteArray baos)))
+
+(defn- zstd-read [^bytes frame]
+  (p/-deserialize (c/zstd-compressor (ser/fressian-serializer)) (atom {})
+                  (ByteArrayInputStream. frame)))
+
+(deftest zstd-reads-concatenated-frames
+  (testing "concatenated frames are valid zstd that the one-shot decoder
+            rejects, so they are streamed. (Skippable frames are not read on
+            the JVM yet: zstd-java's stream decoder does not skip them.)"
+    (let [a (zstd-frame {:first 1}) b (zstd-frame {:second 2})]
+      (is (= {:first 1} (zstd-read (byte-array (concat a b))))
+          "fressian reads the first value of the concatenated content"))))
+
+(deftest zstd-distrusts-a-corrupted-size
+  (testing "the content-size field is outside the checksum. Set to 2 GiB, it
+            used to be allocated before decoding and ended in an
+            OutOfMemoryError. Now such a frame is streamed: the blocks and the
+            checksum decide, and the result is the value or an exception"
+    (let [frame (zstd-frame (vec (range 100000)))
+          fhd (aget frame 4)
+          fcf (bit-and (bit-shift-right fhd 6) 3)
+          at (+ 5 (if (pos? (bit-and fhd 0x20)) 0 1))]
+      (is (= 2 fcf) "a 4-byte size field")
+      (doseq [[i b] (map-indexed vector [0xF0 0xFF 0xFF 0x7F])]
+        (aset frame (+ at i) (unchecked-byte b)))
+      (is (contains? #{::rejected (vec (range 100000))}
+                     (try (zstd-read frame) (catch Exception _ ::rejected)))))))
+
 (deftest zstd-frames-declare-size-and-checksum
   (testing "a frame now carries its content size, so readers decompress it in
             one call, and an XXH64 checksum, so corruption is detected"

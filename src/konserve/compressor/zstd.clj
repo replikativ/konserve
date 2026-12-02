@@ -18,36 +18,49 @@
   has one level, which matches zstd's default level 3 in ratio.
 
   Each part (metadata, value) is one standard zstd frame with its content size
-  and an XXH64 checksum, compressed and decompressed in one call. Frames that
-  earlier versions wrote through zstd-jni's streaming writer carry no content
-  size; those are read through a stream."
+  and an XXH64 checksum, compressed and decompressed in one call. Everything
+  else is read through a stream: frames that earlier versions wrote through
+  zstd-jni's streaming writer (no content size), input the one-shot decoder
+  does not take (concatenated or skippable frames), and frames declaring a size
+  implausible for their length."
   (:require [konserve.protocols :refer [PStoreSerializer -serialize -deserialize]])
   (:import [org.replikativ.zstd ZstdJavaCompressor ZstdJavaDecompressor ZstdJavaInputStream]
            [java.io ByteArrayInputStream ByteArrayOutputStream InputStream OutputStream]
-           [java.util.concurrent ConcurrentLinkedQueue]))
+           [java.util.concurrent ArrayBlockingQueue]))
 
 (def ^:private ^ZstdJavaCompressor compressor
   ;; thread-safe: it pools its contexts
   (ZstdJavaCompressor.))
 
-(def ^:private ^ConcurrentLinkedQueue decompressors
-  ;; a decompressor keeps per-call state, so each call takes its own
-  (ConcurrentLinkedQueue.))
+(def ^:private ^ArrayBlockingQueue decompressors
+  ;; A decompressor keeps per-call state (about 135 KB), so each call takes
+  ;; its own; at most this many stay pooled.
+  (ArrayBlockingQueue. (max 4 (* 2 (.availableProcessors (Runtime/getRuntime))))))
+
+(defn- one-shot-limit
+  "The largest declared size decompressed in one call for `n` bytes of input.
+  The size field is not covered by the checksum, so a corrupted one must not
+  decide an allocation: above this, the stream decoder runs, which allocates
+  as it goes."
+  ^long [^long n]
+  (max (bit-shift-left 1 20) (* 64 n)))
 
 (defn- decompress
-  "The content of the frame in `in`, or nil when the frame does not declare its
-  size (written as a stream)."
+  "The content of `in` decompressed in one call, or nil when that does not
+  apply and the caller should stream: no declared size, an implausible one,
+  or input the one-shot decoder rejects (concatenated or skippable frames --
+  and corrupt input, which the stream then rejects with its own error)."
   ^bytes [^bytes in]
   (let [^ZstdJavaDecompressor d (or (.poll decompressors) (ZstdJavaDecompressor.))]
     (try
-      (let [n (.getDecompressedSize d in 0 (alength in))]
-        (when-not (neg? n)
-          (let [out (byte-array n)
-                m (.decompress d in 0 (alength in) out 0 (alength out))]
-            (when-not (== m n)
-              (throw (ex-info "zstd frame decompressed to a different size than it declares"
-                              {:declared n :actual m})))
-            out)))
+      (let [n (try (.getDecompressedSize d in 0 (alength in))
+                   (catch RuntimeException _ -1))]
+        (when (and (<= 0 n) (<= n (one-shot-limit (alength in))))
+          (let [out (byte-array n)]
+            (try
+              (when (== n (.decompress d in 0 (alength in) out 0 (alength out)))
+                out)
+              (catch RuntimeException _ nil)))))
       (finally (.offer decompressors d)))))
 
 (defrecord ZstdCompressor [serializer]

@@ -15,8 +15,16 @@ All notable, user-visible changes to konserve are documented here.
   [@replikativ/zstd](https://github.com/replikativ/zstd-js), which shadow-cljs
   installs from konserve's `deps.cljs`. It writes byte-2 blobs as uncompressed
   zstd frames, which every zstd decoder reads. Blobs written through zstd-jni
-  stay readable on both platforms. `zstd-compressor`'s `level` argument is
-  accepted and ignored.
+  stay readable on both platforms. Requirements and changes that come with it:
+  - zstd-java needs JDK 17, and konserve now loads it on the JVM whether or
+    not `:zstd` is selected. konserve therefore needs JDK 17 or newer.
+  - `@replikativ/zstd` is an ES module. Node targets need Node 20.19 or newer,
+    or 22.12 or newer, to `require` it.
+  - `zstd-compressor` accepts its `level` argument and ignores it: zstd-java
+    has one level.
+  - Byte 2 is unavailable only on Jolt, where it throws
+    `:konserve/unsupported-compressor` (previously
+    `:konserve/missing-optional-dependency` when zstd-jni was absent).
 - **Paged GC sweeps and non-atomic batch deletion.** `konserve.gc/sweep!`
   reads key metadata one page at a time where a store supports it
   (`PKeyPage`; `k/key-page`), instead of materializing every key, and deletes

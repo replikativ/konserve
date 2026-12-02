@@ -87,7 +87,8 @@
      [^js data]
      (let [n (.-length data)
            ;; single-segment frame: the content size replaces the window size
-           [fcf fcs-len] (cond (< n 256) [0 1] (< n 65792) [1 2] :else [2 4])
+           [fcf fcs-len] (cond (< n 256) [0 1] (< n 65792) [1 2]
+                               (< n 4294967296) [2 4] :else [3 8])
            head (+ 5 fcs-len)
            blocks (max 1 (js/Math.ceil (/ n 131072)))
            out (js/Uint8Array. (+ head (* 3 blocks) n 4))
@@ -98,7 +99,9 @@
        (case fcf
          0 (aset out 5 n)
          1 (.setUint16 dv 5 (- n 256) true)
-         2 (.setUint32 dv 5 n true))
+         2 (.setUint32 dv 5 n true)
+         3 (do (.setUint32 dv 5 (mod n 4294967296) true)
+               (.setUint32 dv 9 (js/Math.floor (/ n 4294967296)) true)))
        (loop [i 0 p head]
          (let [len (min 131072 (- n i))
                last? (>= (+ i len) n)
@@ -119,7 +122,12 @@
      (-deserialize [_ read-handlers bytes]
        (-deserialize serializer read-handlers (zstd/decompress bytes)))
      (-serialize [_ _bytes write-handlers val]
-       (stored-zstd-frame (-serialize serializer nil write-handlers val)))))
+       (let [raw (-serialize serializer nil write-handlers val)]
+         (if (instance? js/Uint8Array raw)
+           (stored-zstd-frame raw)
+           (throw (ex-info "the zstd compressor needs a serializer that produces bytes"
+                           {:type :konserve/unsupported-compressor :compressor :zstd
+                            :serializer (type serializer)})))))))
 
 (defn zstd-compressor
   "A zstd compressor (byte 2). On the JVM it compresses with zstd-java. In
