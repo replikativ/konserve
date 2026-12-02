@@ -86,7 +86,7 @@
   write, while the previous value is still in place, instead of losing data
   at the next read. zstd-java 0.1.13 had such a bug (replikativ/zstd-java#1)."
   [^bytes frame ^bytes raw]
-  (let [back (try (decompress-all frame)
+  (let [^bytes back (try (decompress-all frame)
                   (catch Exception e
                     (throw (ex-info "zstd frame failed verification: it does not decompress"
                                     {:type :konserve/zstd-verification-failed
