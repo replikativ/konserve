@@ -7,7 +7,7 @@
                                         PEDNKeyValueStore -update-in
                                         PBinaryKeyValueStore PKeyIterable
                                         PMultiKeyEDNValueStore PMultiKeySupport
-                                        PAssocSerializers PWriteHookStore]]
+                                        PAssocSerializers PEncodingSupport PWriteHookStore]]
             #?(:clj [konserve.nio-helpers :as nio])
             [konserve.utils #?(:clj :refer :cljs :refer-macros) [async+sync]]))
 
@@ -197,6 +197,16 @@
                     true))))
   PAssocSerializers ;; no serializers needed for memory
   (-assoc-serializers [this _serializers] this)
+
+  PEncodingSupport ;; values are kept as they are, so nothing is compressed
+  (-supported-compressors [_] #{:none})
+  (-assoc-compressor [this type]
+    (if (= :none (or type :none))
+      this
+      (throw (ex-info (str "konserve: the memory store keeps values as they are "
+                           "and cannot compress them with " (pr-str type) ".")
+                      {:type :konserve/unsupported-compressor
+                       :compressor type}))))
   PKeyIterable
   (-keys [_ opts]
     (let [{:keys [sync?]} opts]

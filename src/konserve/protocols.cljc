@@ -58,6 +58,19 @@
 (defprotocol PAssocSerializers
   (-assoc-serializers [this serializers] "Assoc serializers onto this store."))
 
+(defprotocol PEncodingSupport
+  "Which compressors a store applies to what it writes, asked of the connected
+  store rather than of its backend name. Every backend built on `DefaultStore`
+  answers through it, so backends declare nothing; one that bypasses
+  `DefaultStore` and does not implement this is unknown, and callers must not
+  assume it compresses."
+  (-supported-compressors [this]
+    "The set of compressor types this store can write on this platform,
+    `:none` included.")
+  (-assoc-compressor [this type]
+    "This store, writing new values with compressor `type` (`:none` for none).
+    Values already written keep theirs: the compressor is recorded per value."))
+
 (defprotocol PKeyIterable
   "Allows lazy iteration of keys in this store."
   (-keys [this opts]

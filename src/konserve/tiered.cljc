@@ -11,9 +11,9 @@
                                                       -update-in -dissoc -bget -bassoc
                                                       -keys -multi-get -multi-assoc -multi-dissoc -assoc-serializers
                                                       PEDNKeyValueStore PBinaryKeyValueStore
-                                                      PKeyIterable PAssocSerializers PMultiKeySupport
+                                                      PKeyIterable PAssocSerializers PEncodingSupport PMultiKeySupport
                                                       PMultiKeyEDNValueStore]]
-            [konserve.utils :refer [meta-update multi-key-capable? kv-keys invoke-write-hooks! #?(:clj async+sync) *default-sync-translation*]
+            [konserve.utils :refer [meta-update multi-key-capable? supported-compressors assoc-compressor kv-keys invoke-write-hooks! #?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             [superv.async :refer [go-try- <?-]]
             [replikativ.logging :as log]))
@@ -869,6 +869,20 @@
     (clojure.core/assoc this
                         :frontend-store (-assoc-serializers (:frontend-store this) serializers)
                         :backend-store  (-assoc-serializers (:backend-store  this) serializers)))
+
+  ;; What the backend writes is what is stored; the frontend is a cache. It
+  ;; takes the compressor too when it can (a DefaultStore frontend), and keeps
+  ;; its own otherwise (a memory frontend keeps values as they are).
+  PEncodingSupport
+  (-supported-compressors [_] (supported-compressors backend-store))
+  (-assoc-compressor [this type]
+    (clojure.core/assoc this
+                        ;; refuses what the backend cannot write
+                        :backend-store (assoc-compressor backend-store type)
+                        :frontend-store (if (contains? (or (supported-compressors frontend-store) #{:none})
+                                                       (or type :none))
+                                          (assoc-compressor frontend-store type)
+                                          frontend-store)))
 
   PKeyIterable
   (-keys [_this opts]
