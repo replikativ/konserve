@@ -6,7 +6,9 @@ All notable, user-visible changes to konserve are documented here.
 
 ### Changed
 - **boring 0.1.42** (from 0.1.35). The JVM codec writes the same bytes; the
-  releases in between bring boring to Jolt.
+  releases in between bring boring to Jolt. Boring stores written on Jolt now
+  hold every value type the JVM writes, doubles included, with the JVM's
+  bytes, limits and error types.
 - **On Jolt, stores report `:zstd` where libzstd loads.**
   `available-compressors`, and so `supported-compressors` of a store, now
   probes libzstd on Jolt instead of answering without it, so a library
@@ -89,12 +91,6 @@ All notable, user-visible changes to konserve are documented here.
   backend on `DefaultStore` is covered, a throwing sink is logged and never
   fails an operation, and with no sink the cost is one deref per measurement
   site.
-
-### Changed
-- **Boring 0.1.42.**
-  - On Jolt, Boring stores now hold every value type the JVM writes, and the
-    bytes match the JVM's. Before, they could not hold doubles.
-  - The Jolt reader now has the JVM's limits and error types.
 
 ### Fixed
 - **A tiered write-through `multi-assoc`, `multi-dissoc` or `dissoc` is no
