@@ -142,7 +142,9 @@
       (finally (alter-var-root #'c/*verify-zstd-writes* (constantly true))))))
 
 (deftest without-libzstd-the-error-is-typed
+  (is (true? (zstd/available?)))
   (with-redefs [zstd/native-zstd (delay {:error (ex-info "libzstd did not load" {})})]
+    (is (false? (zstd/available?)))
     (doseq [f [#(frame-of (compressor) {:a 1})
                #(read-frame (compressor) (unbase64 zstd-java-frame))]]
       (let [e (try (f) nil (catch clojure.lang.ExceptionInfo e e))]

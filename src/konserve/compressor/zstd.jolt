@@ -84,6 +84,12 @@
                   {:version v}))
               (catch Throwable e {:error e}))))
 
+(defn available?
+  "Whether byte 2 works in this process: libzstd loaded and is at least 1.4.0.
+  Probed once, on the first call or the first use of the compressor."
+  []
+  (nil? (:error @native-zstd)))
+
 (defn- ensure-native! []
   (let [{:keys [error]} @native-zstd]
     (when error
