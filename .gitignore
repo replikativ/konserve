@@ -27,3 +27,6 @@ public
 
 # internal design scratch (not part of the published library)
 .internal/
+
+# Jolt classpath cache
+.jolt/
