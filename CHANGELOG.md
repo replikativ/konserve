@@ -5,6 +5,18 @@ All notable, user-visible changes to konserve are documented here.
 ## Unreleased
 
 ### Changed
+- **A lean JVM classpath.** The ClojureScript compiler and Closure (~25 MB)
+  no longer reach JVM consumers: hasch, superv.async, geheimnis and incognito
+  dropped it from their runtime dependencies, and it is excluded from the
+  ClojureScript-only libraries that declare it (fress, cljs-node-io,
+  cljs-cache). Those libraries stay runtime dependencies, so a ClojureScript
+  consumer lists nothing new beyond the compiler its build already has; on
+  the JVM they are a few KB that nothing loads. A JVM consumer's classpath
+  goes from 41 jars (33.0 MB) to 34 (7.6 MB).
+- **`cljs.cache` comes from `com.github.pkpkpk/cljs-cache` 1.0.21**, the
+  maintained release of the namespace, instead of `org.clojars.mmb90/cljs-cache`
+  0.1.4, which put a Boot test runner and core.async 0.2 on the classpath. A
+  project carrying both had two jars with the same namespace.
 - **lz4-java moves to `at.yawk.lz4/lz4-java` 1.15.0** (from
   `org.lz4/lz4-java` 1.8.0), where lz4-java is maintained now. 1.8.0 has
   CVE-2025-12183, CVE-2025-66566 and later advisories, one of them in

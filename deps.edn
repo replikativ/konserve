@@ -21,11 +21,14 @@
         ;; though serializers.cljc only uses fressian and edn, and konserve is
         ;; compiled into datahike's `dthk` native image, where a reflective call
         ;; works only if it was registered at build time.
-        org.replikativ/incognito {:mvn/version "0.3.73"}
-        org.replikativ/hasch {:mvn/version "0.4.104"}
-        org.replikativ/superv.async {:mvn/version "0.3.56"}
+        ;; incognito, hasch, superv.async and geheimnis no longer declare the
+        ;; ClojureScript compiler (~25 MB with Closure) at run time from these
+        ;; releases on.
+        org.replikativ/incognito {:mvn/version "0.3.80"}
+        org.replikativ/hasch {:mvn/version "0.4.105"}
+        org.replikativ/superv.async {:mvn/version "0.3.57"}
         ;; Includes the synchronous JVM AEAD APIs used by :aes-gcm.
-        org.replikativ/geheimnis {:mvn/version "0.2.40"}
+        org.replikativ/geheimnis {:mvn/version "0.2.41"}
         ;; at.yawk.lz4 is where lz4-java is maintained now (same net.jpountz
         ;; packages); org.lz4 1.8.0 has CVE-2025-12183 and CVE-2025-66566 and
         ;; 1.8.1 is only a relocation POM.
@@ -33,12 +36,25 @@
         ;; compressor byte 2: pure Java, no native binaries
         org.replikativ/zstd-java {:mvn/version "0.1.16"}
         org.replikativ/logging {:mvn/version "0.1.3"}
-        ;; cljs
-        com.github.pkpkpk/cljs-node-io {:mvn/version "2.0.339"}
-        com.github.pkpkpk/fress {:mvn/version "0.4.317"}
-        org.clojars.mmb90/cljs-cache {:mvn/version "0.1.4"
-                                      ;; The upstream POM puts its Boot test runner on the runtime classpath.
-                                      :exclusions [crisptrutski/boot-cljs-test]}}
+        ;; ClojureScript-only libraries. They stay runtime dependencies: a
+        ;; dependency list serves every runtime, and an alias never reaches a
+        ;; consumer, so a cljs consumer gets them from here without listing
+        ;; them. On the JVM they are a few KB of .cljs files nothing loads. Only
+        ;; the ClojureScript compiler, which each declares at run time, is
+        ;; excluded; the exclusion is written into konserve's pom, so it holds
+        ;; for every consumer, and every cljs build brings its own compiler.
+        ;; fress: fressian on ClojureScript (konserve's default serializer).
+        com.github.pkpkpk/fress {:mvn/version "0.4.317"
+                                 :exclusions [org.clojure/clojurescript]}
+        ;; cljs-node-io: the Node file store.
+        com.github.pkpkpk/cljs-node-io {:mvn/version "2.0.339"
+                                        :exclusions [org.clojure/clojurescript]}
+        ;; cljs.cache for konserve.cache. This is the maintained release of the
+        ;; namespace (datahike uses it); org.clojars.mmb90/cljs-cache 0.1.4,
+        ;; used before, put a Boot test runner and core.async 0.2 on the
+        ;; classpath, and the two jars carry the same namespace.
+        com.github.pkpkpk/cljs-cache {:mvn/version "1.0.21"
+                                      :exclusions [org.clojure/clojurescript]}}
  :aliases {;; End-to-end vertical check: PSS index nodes through the boring
            ;; serializer. Not a library dependency.
            :pss {:extra-paths ["test" "test-pss"]
