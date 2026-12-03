@@ -21,19 +21,16 @@
         ;; though serializers.cljc only uses fressian and edn, and konserve is
         ;; compiled into datahike's `dthk` native image, where a reflective call
         ;; works only if it was registered at build time.
-        org.replikativ/incognito {:mvn/version "0.3.73"}
-        ;; hasch, superv.async, geheimnis and fress all declare the
-        ;; ClojureScript compiler as a runtime dependency; with Closure that is
-        ;; ~25 MB on every JVM consumer's classpath. Exclude it everywhere: cljs
-        ;; consumers bring their own compiler, and this repository's cljs builds
-        ;; get it from the :cljs alias.
-        org.replikativ/hasch {:mvn/version "0.4.104"
-                              :exclusions [org.clojure/clojurescript]}
-        org.replikativ/superv.async {:mvn/version "0.3.56"
-                                     :exclusions [org.clojure/clojurescript]}
+        ;; incognito, hasch, superv.async and geheimnis declare only JVM
+        ;; dependencies from these releases on: the ClojureScript compiler
+        ;; (~25 MB with Closure) and cljs-only libraries moved to their :cljs
+        ;; aliases. cljs consumers bring their own compiler, and this
+        ;; repository's cljs builds get it from the :cljs alias.
+        org.replikativ/incognito {:mvn/version "0.3.80"}
+        org.replikativ/hasch {:mvn/version "0.4.105"}
+        org.replikativ/superv.async {:mvn/version "0.3.57"}
         ;; Includes the synchronous JVM AEAD APIs used by :aes-gcm.
-        org.replikativ/geheimnis {:mvn/version "0.2.40"
-                                  :exclusions [org.clojure/clojurescript]}
+        org.replikativ/geheimnis {:mvn/version "0.2.41"}
         ;; at.yawk.lz4 is where lz4-java is maintained now (same net.jpountz
         ;; packages); org.lz4 1.8.0 has CVE-2025-12183 and CVE-2025-66566 and
         ;; 1.8.1 is only a relocation POM.
