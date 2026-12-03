@@ -11,6 +11,15 @@ orbs:
 # dependency's warnings are real but are not fixable from here.
 
 jobs:
+  clojurific:
+    docker:
+      - image: cimg/clojure:1.12-openjdk-21.0-node
+    steps:
+      - checkout
+      - run:
+          name: Run Konserve's ClojureScript suites on native Node ES modules
+          command: bin/test-clojurific
+
   reflection:
     docker:
       - image: clojure:temurin-21-tools-deps
@@ -37,6 +46,7 @@ workflows:
   build-test-and-deploy:
     jobs:
       - reflection
+      - clojurific
       - tools/setup:
           context: docker-deploy
           setup_cljs: true
@@ -65,6 +75,7 @@ workflows:
             branches:
               only: main
           requires:
+            - clojurific
             - tools/unittest
             - tools/cljstest
       - tools/release:
