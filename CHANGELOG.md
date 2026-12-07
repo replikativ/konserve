@@ -6,11 +6,22 @@ All notable, user-visible changes to konserve are documented here.
 
 ### Added
 - **Redacting store credentials.** Use `konserve.secret/secret` for literal
-  credentials and `konserve.secret/ref` for credentials obtained on demand.
-  Store operations still accept plain strings under known credential keys and
-  log a one-time warning per key. Existing backends receive plain values at
-  dispatch. Data serializers reject literals, and the explicit CBOR transport
-  supports authenticated, encrypted create and delete requests.
+  credentials and `konserve.secret/ref` for credentials obtained on demand
+  (`{:env ...}`, a bounded local `{:file ...}`, or a function). Store
+  operations still accept plain strings under known credential keys
+  (now including Azure's `:connection-string`) and log a one-time warning per
+  key. Konserve's own serializers reject literals and write references by
+  descriptor; a reference read back from data is untrusted, and `reveal`
+  refuses it until the deployment replaces it with one it approves. The CBOR
+  transport carries literals only in create, delete and connect request frames bound to
+  their operation, for a caller that has verified an authenticated, encrypted
+  channel. Encryption keys stay wrapped until konserve's encryptor uses them.
+- **Limit: backends that have not adopted the type still see plain strings.**
+  For them, konserve reveals credentials just before dispatch. Their own
+  diagnostics then still expose those values as before: the Redis URI in
+  exception messages, S3 and DynamoDB configs in exception data, and the JDBC
+  spec in its printable record and pool id. Each backend closes this when it
+  adopts `konserve.secret`.
 
 ### Changed
 - **A lean JVM classpath.** The ClojureScript compiler and Closure (~25 MB)

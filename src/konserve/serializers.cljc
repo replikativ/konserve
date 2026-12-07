@@ -35,7 +35,7 @@
             read-tag (get read-handlers tag cbor-tags/parse-tagged-literal)
             read-secret-tag (fn [[tag-name value :as content]]
                               (case tag-name
-                                "konserve/secret" (secret/ref value)
+                                "konserve/secret" (secret/data-ref value)
                                 "konserve.secret/Secret" (secret/refuse-serialization nil)
                                 (read-tag content)))
             write-ref (fn [x]
@@ -63,7 +63,7 @@
                          (.writeObject writer descriptor))))}})
      (def ^:private secret-fressian-readers
        {"konserve/secret" (reify ReadHandler
-                            (read [_ reader _ _] (secret/ref (.readObject reader))))
+                            (read [_ reader _ _] (secret/data-ref (.readObject reader))))
         "konserve.secret/Secret" (reify ReadHandler
                                    (read [_ _ _ _] (secret/refuse-serialization nil)))}))
    :cljs
@@ -75,7 +75,7 @@
                       (fw/writeTag writer "konserve/secret" 1)
                       (fw/writeObject writer descriptor)))})
      (def ^:private secret-fressian-readers
-       {"konserve/secret" (fn [reader _ _] (secret/ref (fr/readObject reader)))
+       {"konserve/secret" (fn [reader _ _] (secret/data-ref (fr/readObject reader)))
         "konserve.secret/Secret" (fn [& _] (secret/refuse-serialization nil))})))
 
 (defrecord FressianSerializer [custom-read-handlers custom-write-handlers]
@@ -364,7 +364,7 @@
              (-namespace [_] "konserve.serializers")))
   PStoreSerializer
   (-deserialize [_ read-handlers s]
-    (read-string-safe (assoc @read-handlers 'konserve/secret secret/ref) s))
+    (read-string-safe (assoc @read-handlers 'konserve/secret secret/data-ref) s))
   (-serialize [_ #?(:clj output-stream :cljs _) _ val]
     (secret/check-edn-data! val)
     #?(:cljs (pr-str val)

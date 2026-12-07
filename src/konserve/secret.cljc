@@ -1,5 +1,10 @@
 (ns konserve.secret
-  "Credentials that redact in diagnostics and require explicit access."
+  "Credentials that redact in diagnostics and require explicit access.
+
+   Read `#konserve/secret` at runtime, from configuration files through
+   `clojure.edn/read-string` with this reader, not as a literal in source code:
+   AOT compilation cannot embed a Secret's closure, and ClojureScript cannot
+   emit the value at compile time."
   (:refer-clojure :exclude [ref])
   (:require [clojure.walk :as walk]
             #?(:cljs [cljs.reader :as reader])))
@@ -46,7 +51,7 @@
     (str "#konserve/secret " (pr-str source))
     "#<SecretRef in-process>"))
 
-(deftype SecretRef [source]
+(deftype SecretRef [source trusted?]
   Object
   (toString [_] (ref-text source))
   #?@(:cljs
@@ -55,12 +60,16 @@
        (-pr-writer [_ writer _] (-write writer (ref-text source)))
        IEquiv
        (-equiv [_ other]
-               (and (instance? SecretRef other) (= source (.-source ^SecretRef other))))
+               (and (instance? SecretRef other)
+                    (= source (.-source ^SecretRef other))
+                    (= trusted? (.-trusted? ^SecretRef other))))
        IHash
        (-hash [_] 16391)]
       :clj
       [(equals [_ other]
-               (and (instance? SecretRef other) (= source (.-source ^SecretRef other))))
+               (and (instance? SecretRef other)
+                    (= source (.-source ^SecretRef other))
+                    (= trusted? (.-trusted? ^SecretRef other))))
        (hashCode [_] 16391)
        clojure.lang.IHashEq
        (hasheq [_] 16391)]))
@@ -103,17 +112,38 @@
     (string? x) (Secret. (fn [] x))
     :else (throw (ex-info "A Secret requires a string." {:type ::invalid-secret}))))
 
+(defn- descriptor? [source]
+  (and (map? source)
+       (= 1 (count source))
+       (let [[k v] (first source)]
+         (and (#{:env :file} k) (string? v) (seq v)))))
+
 (defn ref
-  "Make a deferred credential from {:env name}, {:file path}, or a zero-argument function."
+  "Make a deferred credential from {:env name}, {:file path}, or a zero-argument function.
+   Use it for references the deployment itself configures. A reference decoded from
+   data that crossed a process boundary is untrusted; see `data-ref`."
   [source]
-  (when-not (or (fn? source)
-                (and (map? source)
-                     (= 1 (count source))
-                     (let [[k v] (first source)]
-                       (and (#{:env :file} k) (string? v) (seq v)))))
+  (when-not (or (fn? source) (descriptor? source))
     (throw (ex-info "A SecretRef requires an environment name, file path, or function."
                     {:type ::invalid-ref})))
-  (SecretRef. source))
+  (SecretRef. source true))
+
+(defn data-ref
+  "Make an untrusted reference from a descriptor decoded from data: a request, a
+   message or a stored value. It prints and serializes like any reference, but
+   `reveal` refuses it. A server replaces it with a reference or value its own
+   allowlist approves; otherwise a caller could name the server's environment
+   variables or files and receive their contents through a backend it controls."
+  [source]
+  (when-not (descriptor? source)
+    (throw (ex-info "A SecretRef requires an environment name or file path."
+                    {:type ::invalid-ref})))
+  (SecretRef. source false))
+
+(defn trusted-ref?
+  "True for a reference made by `ref`, false for one decoded from data."
+  [x]
+  (and (instance? SecretRef x) (true? (.-trusted? ^SecretRef x))))
 
 (defn from-fn
   "Make a deferred credential from a zero-argument in-process function."
@@ -128,22 +158,67 @@
   (let [source (.-source x)]
     (when (map? source) source)))
 
+(def max-file-bytes
+  "The largest credential file a {:file path} reference reads."
+  65536)
+
+(defn- local-path? [path]
+  ;; A scheme of two or more characters marks a URL; one letter is a Windows drive.
+  (not (re-find #"^[A-Za-z][A-Za-z0-9+.-]+:" path)))
+
+#?(:jolt nil
+   :clj
+   (defn- read-local-file [^String path]
+     (let [file (java.io.File. path)]
+       (when-not (.isFile file)
+         (throw (ex-info "Not a regular file." {})))
+       (with-open [in (java.io.FileInputStream. file)]
+         (let [out (java.io.ByteArrayOutputStream.)
+               buf (byte-array 4096)]
+           (loop []
+             (let [n (.read in buf)]
+               (when (pos? n)
+                 (.write out buf 0 n)
+                 (when (> (.size out) max-file-bytes)
+                   (throw (ex-info "Credential file too large." {})))
+                 (recur))))
+           (String. (.toByteArray out) "UTF-8"))))))
+
+(defn- read-file
+  "Read a credential file from the local file system only: never a URL, a device
+   or a file larger than `max-file-bytes`."
+  [path]
+  (when-not (local-path? path)
+    (throw (ex-info "A {:file ...} reference must name a local path." {})))
+  #?(:jolt (slurp path)
+     :clj (read-local-file path)
+     :cljs (when (exists? js/require)
+             (let [fs (js/require "fs")
+                   stat (.statSync fs path)]
+               (when-not (.isFile stat)
+                 (throw (ex-info "Not a regular file." {})))
+               (when (> (.-size stat) max-file-bytes)
+                 (throw (ex-info "Credential file too large." {})))
+               (.readFileSync fs path "utf8")))))
+
 (defn reveal
-  "Read a literal Secret or resolve a SecretRef on demand. Pass other values through."
+  "Read a literal Secret or resolve a SecretRef on demand. Pass other values through.
+   An untrusted reference (see `data-ref`) is refused."
   [x]
   (cond
     (secret? x) ((.-value-fn ^Secret x))
     (ref? x)
     (let [source (.-source ^SecretRef x)
+          _ (when-not (trusted-ref? x)
+              (throw (ex-info "This SecretRef came from external data and needs deployment approval."
+                              {:type ::ref-not-approved :ref source})))
           value (try
                   (cond
                     (fn? source) (source)
                     (:env source) #?(:clj (System/getenv (:env source))
                                      :cljs (when (exists? js/process)
                                              (some-> js/process .-env (aget (:env source)))))
-                    (:file source) #?(:clj (slurp (:file source))
-                                      :cljs (when (exists? js/require)
-                                              (.readFileSync (js/require "fs") (:file source) "utf8"))))
+                    (:file source) (read-file (:file source)))
                   (catch #?(:clj Exception :cljs :default) _
                     (throw (ex-info "Could not resolve SecretRef." {:type ::resolution-failed}))))]
       (if (string? value)
@@ -169,10 +244,19 @@
   [x]
   (or (descriptor x) (refuse-serialization x)))
 
+(defn- printed-children
+  "What the printer may write for x besides x itself: collection elements,
+   metadata (with *print-meta*), and exception data."
+  [x]
+  (concat (when (coll? x) (seq x))
+          (when-let [m (meta x)] [m])
+          (when-let [d (ex-data x)] [d])
+          (when-let [c (ex-cause x)] [c])))
+
 (defn check-edn-data!
   "Reject values that can print only in diagnostic form before writing EDN data."
   [value]
-  (doseq [x (tree-seq coll? seq value)]
+  (doseq [x (tree-seq #(or (coll? %) (meta %) (ex-data %) (ex-cause %)) printed-children value)]
     (cond
       (secret? x) (refuse-serialization x)
       (ref? x) (ref-data x))))

@@ -8,6 +8,10 @@
             [konserve.secret.cbor :as transport]
             [konserve.serializers :as serializers]
             [konserve.store :as store]
+            [boring.core :as boring]
+            [konserve.encryptor]
+            [org.replikativ.geheimnis.codec]
+            [clojure.core.async :as async]
             #?(:clj [taoensso.trove :as trove]))
   #?(:clj (:import [java.io ByteArrayOutputStream ByteArrayInputStream StringWriter])))
 
@@ -57,8 +61,15 @@
 
 (deftest ordinary-serializers-refuse-literals-and-preserve-reference-descriptors
   (doseq [serializer (vals serializers/byte->serializer)]
-    (let [r {:nested [(secret/ref {:env "DATABASE_PASSWORD"})]}]
-      (is (= r (unserialize serializer (serialize serializer r))))
+    (let [descriptor {:env "DATABASE_PASSWORD"}
+          decoded (unserialize serializer (serialize serializer {:nested [(secret/ref descriptor)]}))
+          r (get-in decoded [:nested 0])]
+      (testing "a reference read back from data keeps its descriptor but is untrusted"
+        (is (= {:nested [(secret/data-ref descriptor)]} decoded))
+        (is (secret/ref? r))
+        (is (not (secret/trusted-ref? r)))
+        (is (= descriptor (secret/descriptor r)))
+        (is (= ::secret/ref-not-approved (error-type #(secret/reveal r)))))
       (doseq [credential [(secret/secret "write-test") (secret/from-fn (constantly "write-test"))]]
         (is (= ::secret/serialization-refused
                (error-type #(serialize serializer {:nested [credential]}))))))))
@@ -67,11 +78,19 @@
   (let [opts {:operation :create-database :authenticated? true :encrypted? true}
         payload {:password (secret/secret "test-pw")
                  :token (secret/ref {:file "/run/credentials/file"})}
-        frame (transport/encode-request payload opts)]
-    (is (= payload (transport/decode-request frame opts)))
-    (is (= payload (transport/decode-request frame (assoc opts :operation :delete-database))))
-    (is (= ::secret/serialization-refused
-           (error-type #(unserialize (serializers/boring-serializer) frame))))
+        frame (transport/encode-request payload opts)
+        decoded (transport/decode-request frame opts)]
+    (testing "literals round-trip; refs arrive untrusted"
+      (is (= (:password payload) (:password decoded)))
+      (is (= (secret/data-ref {:file "/run/credentials/file"}) (:token decoded)))
+      (is (not (secret/trusted-ref? (:token decoded)))))
+    (testing "a frame decodes only for the operation it names"
+      (is (= ::transport/operation-mismatch
+             (error-type #(transport/decode-request frame (assoc opts :operation :delete-database))))))
+    (testing "ordinary and bare decoders never yield the plaintext as a string"
+      (is (= ::secret/serialization-refused
+             (error-type #(unserialize (serializers/boring-serializer) frame))))
+      (is (not (str/includes? (pr-str (boring/decode frame)) "test-pw"))))
     (doseq [changed [{:authenticated? false} {:encrypted? false} {:operation :transact}]]
       (is (= ::transport/transport-refused
              (error-type #(transport/encode-request payload (merge opts changed)))))
@@ -92,6 +111,75 @@
 (defmethod store/-delete-store ::legacy [config _]
   (swap! received conj config)
   nil)
+(defmethod store/-release-store ::legacy [config _ _]
+  (swap! received conj config)
+  nil)
+
+(deftest legacy-backends-keep-encryption-wrapped-and-refuse-untrusted-refs
+  (let [opts {:sync? true}
+        key-secret (secret/secret "aes-key")
+        cfg {:backend ::legacy :id (random-uuid) :password (secret/secret "pw")
+             :config {:encoding {:encryptor {:type :aes :key key-secret}}}}]
+    (reset! received [])
+    (store/connect-store cfg opts)
+    (testing "credentials reach the legacy backend as strings, the encryption key stays wrapped"
+      (is (= "pw" (:password (first @received))))
+      (is (= key-secret (get-in (first @received) [:config :encoding :encryptor :key]))))
+    (testing "an untrusted reference is refused before dispatch"
+      (reset! received [])
+      (let [untrusted (assoc cfg :password (secret/data-ref {:env "HOME"}))]
+        (is (= ::secret/ref-not-approved (error-type #(store/connect-store untrusted opts))))
+        (is (empty? @received))
+        (testing "on the async path as a value on the channel, not a throw"
+          (let [ch (store/connect-store untrusted {:sync? false})
+                result #?(:clj (async/<!! ch) :cljs nil)]
+            (is (some? ch))
+            #?(:clj (is (= ::secret/ref-not-approved (:type (ex-data result))))))))
+      (testing "release does not resolve references"
+        (let [missing (assoc cfg :password (secret/ref {:env "KONSERVE_TEST_UNSET_VARIABLE"}))]
+          (store/release-store missing nil opts)
+          (is (secret/ref? (:password (last @received)))))))))
+
+(deftest file-references-read-bounded-local-files-only
+  (is (= ::secret/resolution-failed
+         (error-type #(secret/reveal (secret/ref {:file "https://example.invalid/credential"})))))
+  (is (= ::secret/resolution-failed
+         (error-type #(secret/reveal (secret/ref {:file "file:///etc/hostname"})))))
+  #?(:clj
+     (let [f (java.io.File/createTempFile "konserve-credential" ".txt")
+           dir (.getParentFile f)]
+       (try
+         (spit f "file-credential")
+         (is (= "file-credential" (secret/reveal (secret/ref {:file (str f)}))))
+         (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file (str dir)})))))
+         (spit f (apply str (repeat (inc secret/max-file-bytes) "x")))
+         (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file (str f)})))))
+         (finally (.delete f))))))
+
+(deftest edn-check-covers-metadata-and-exception-data
+  (let [s (secret/secret "edn-pw")]
+    (is (= ::secret/serialization-refused
+           (error-type #(secret/check-edn-data! (with-meta [1] {:password s})))))
+    (is (= ::secret/serialization-refused
+           (error-type #(secret/check-edn-data! {:error (ex-info "boom" {:password s})}))))
+    (is (= ::secret/serialization-refused
+           (error-type #(secret/check-edn-data! (ex-info "outer" {} (ex-info "inner" {:p s}))))))
+    (is (nil? (secret/check-edn-data! (with-meta [1] {:ok true}))))))
+
+(deftest raw-aes-gcm-keys-and-azure-connection-strings-are-wrapped
+  (let [hex (apply str (repeat 64 "a"))
+        raw (org.replikativ.geheimnis.codec/hex->bytes hex)
+        wrapped (store/wrap-credentials {:backend :memory
+                                         :config {:encryptor {:type :aes-gcm :key raw}}
+                                         :connection-string "AccountKey=azure-test-key"})]
+    (is (secret/secret? (get-in wrapped [:config :encryptor :key])))
+    (is (= hex (secret/reveal (get-in wrapped [:config :encryptor :key]))))
+    (is (secret/secret? (:connection-string wrapped)))
+    (is (not (str/includes? (pr-str wrapped) "azure-test-key")))
+    #?(:clj
+       (let [enc (konserve.encryptor/aes-gcm-encryptor {:key hex})]
+         (is (not (map? enc)))
+         (is (not (str/includes? (pr-str enc) hex)))))))
 
 (deftest backend-boundary-resolves-credentials-and-preserves-safe-config
   (let [resolutions (atom 0)

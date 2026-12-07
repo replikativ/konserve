@@ -81,7 +81,9 @@
          :cljs (no-sync-aead!))
       (go-try- (<?- (aead/aead-decrypt blob-key nonce aad ciphertext))))))
 
-(defrecord AESGCMEncryptor [key]
+;; A deftype, not a record: records are maps, and printers, incognito and
+;; serializers walk their fields. The raw master key must not be one of those.
+(deftype AESGCMEncryptor [key]
   PEncryptor
   (-encrypt [_ plaintext aad env] (gcm-encrypt key plaintext aad env))
   (-decrypt [_ ciphertext aad env] (gcm-decrypt key ciphertext aad env)))
@@ -163,7 +165,7 @@
     (throw (ex-info "AES key not provided."
                     {:type :aes-encryptor-key-missing
                      :config config}))
-    (->AESEncryptor key)))
+    (->AESEncryptor (if (string? key) (secret/secret key) key))))
 
 (def byte->encryptor
   {0 null-encryptor

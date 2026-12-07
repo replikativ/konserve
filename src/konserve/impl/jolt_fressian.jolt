@@ -18,7 +18,7 @@
 (defn read-value [in handlers custom]
   (require-empty handlers)
   (f/read (.readAllBytes in) :handlers (merge {"pvec" read-vector} custom
-                  {"konserve/secret" (fn [reader _ _] (secret/ref (r/readObject reader)))
+                  {"konserve/secret" (fn [reader _ _] (secret/data-ref (r/readObject reader)))
                    "konserve.secret/Secret" (fn [& _] (secret/refuse-serialization nil))})))
 
 (defn write-value [out handlers custom value]

@@ -33,6 +33,7 @@
   (:require [konserve.memory]
             [konserve.protocols :as p]
             [konserve.secret :as secret]
+            [org.replikativ.geheimnis.codec :as codec]
             [clojure.walk :as walk]
             [replikativ.logging :as log #?@(:cljs [:include-macros true])]
             [konserve.tiered :as tiered]
@@ -54,6 +55,17 @@
       (secret/secret value))
     value))
 
+(defn- gcm-key->string
+  "An :aes-gcm key given as 32 raw bytes, as its hexadecimal form, which the
+   encryptor also accepts, so it can be wrapped like any other credential.
+   Legacy :aes keys keep their type: the key derivation hashes the value as given."
+  [type key]
+  (if (and (= :aes-gcm type)
+           #?(:clj (bytes? key) :cljs (instance? js/Uint8Array key))
+           (= 32 (codec/blen key)))
+    (codec/bytes->hex key)
+    key))
+
 (defn wrap-credentials
   "Wrap legacy credential strings in a store config without resolving refs.
    Warns once per key per process. Handles nested store and encoding configs."
@@ -69,7 +81,8 @@
                                 value value)]
          (cond-> wrapped
            (get-in wrapped [:encryptor :key])
-           (update-in [:encryptor :key] #(wrap-credential :encryptor/key %))))
+           (update-in [:encryptor :key] #(wrap-credential :encryptor/key
+                                                          (gcm-key->string (get-in wrapped [:encryptor :type]) %)))))
        value))
    config))
 
@@ -234,13 +247,42 @@
 (defmethod -secret-aware? :memory [_] true)
 #?(:clj (defmethod -secret-aware? :file [_] true))
 
-(defn- dispatch-config [operation config]
+(defn- reveal-outside-encryption
+  "Apply `f` to every value of a config except encryption settings. Konserve's
+   own encryptor unwraps its key where it uses it; a legacy backend that hands its
+   config to DefaultStore would otherwise keep the key in plaintext."
+  [config f]
+  (cond
+    (map? config) (reduce-kv (fn [m k v]
+                               (assoc m k (if (= :encryptor k) v (reveal-outside-encryption v f))))
+                             config config)
+    (vector? config) (mapv #(reveal-outside-encryption % f) config)
+    (set? config) (into #{} (map #(reveal-outside-encryption % f)) config)
+    :else (f config)))
+
+(defn- legacy-backend? [operation backend]
+  (not (or (-secret-aware? backend)
+           (identical? (get-method operation backend) (get-method operation :default)))))
+
+(defn- reveal-literal [x]
+  (if (secret/secret? x) (secret/reveal x) x))
+
+(defn- call-backend
+  "Validate, adapt the config for the backend and call `f` with it. A backend that
+   has not declared itself secret-aware receives plain strings, except under
+   `:encryptor`; `resolve` decides what happens to credentials. Resolution errors
+   follow `opts`: thrown on the sync path, delivered on the channel otherwise."
+  [operation config opts resolve f]
   (validate-store-config config)
-  (let [backend (:backend config)]
-    (if (or (-secret-aware? backend)
-            (identical? (get-method operation backend) (get-method operation :default)))
-      config
-      (walk/postwalk secret/reveal config))))
+  (if (legacy-backend? operation (:backend config))
+    (let [revealed (try
+                     (reveal-outside-encryption config resolve)
+                     (catch #?(:clj Exception :cljs :default) e
+                       (if (:sync? opts) (throw e) e)))]
+      (if (instance? #?(:clj Throwable :cljs js/Error) revealed)
+        (go revealed)
+        (f revealed)))
+    (f config)))
 
 (defn connect-store
   "Connect to a konserve store based on :backend key in config.
@@ -264,7 +306,8 @@
      ;; Every backend dispatches through here with the full config, so this is
      ;; the one place that can hand the store its own identity — including
      ;; backends like LMDB that bypass DefaultStore entirely.
-     (with-store-config (-connect-store (dispatch-config -connect-store config) opts) config opts))))
+     (with-store-config (call-backend -connect-store config opts secret/reveal #(-connect-store % opts))
+       config opts))))
 
 (defn create-store
   "Create a new store.
@@ -283,7 +326,8 @@
   ([config opts]
    (let [opts (or opts {:sync? false})
          config (wrap-credentials config)]
-     (with-store-config (-create-store (dispatch-config -create-store config) opts) config opts))))
+     (with-store-config (call-backend -create-store config opts secret/reveal #(-create-store % opts))
+       config opts))))
 
 (defn store-exists?
   "Check if a store exists at the given configuration.
@@ -297,8 +341,9 @@
   ([config]
    (store-exists? config {:sync? false}))
   ([config opts]
-   (-store-exists? (dispatch-config -store-exists? (wrap-credentials config))
-                   (or opts {:sync? false}))))
+   (let [opts (or opts {:sync? false})]
+     (call-backend -store-exists? (wrap-credentials config) opts secret/reveal
+                   #(-store-exists? % opts)))))
 
 (defn delete-store
   "Delete/clean up an existing store (removes underlying storage).
@@ -312,8 +357,9 @@
   ([config]
    (delete-store config {:sync? false}))
   ([config opts]
-   (-delete-store (dispatch-config -delete-store (wrap-credentials config))
-                  (or opts {:sync? false}))))
+   (let [opts (or opts {:sync? false})]
+     (call-backend -delete-store (wrap-credentials config) opts secret/reveal
+                   #(-delete-store % opts)))))
 
 (defn release-store
   "Release connections and resources held by a store.
@@ -328,8 +374,11 @@
   ([config store]
    (release-store config store {:sync? false}))
   ([config store opts]
-   (-release-store (dispatch-config -release-store (wrap-credentials config))
-                   store (or opts {:sync? false}))))
+   ;; Releasing needs no access, so refs stay unresolved: a credential that has
+   ;; since become unavailable must not prevent cleanup.
+   (let [opts (or opts {:sync? false})]
+     (call-backend -release-store (wrap-credentials config) opts reveal-literal
+                   #(-release-store % store opts)))))
 
 ;; =============================================================================
 ;; Built-in Backend Implementations

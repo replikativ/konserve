@@ -1,48 +1,71 @@
 (ns konserve.secret.cbor
   "Credential handlers for ordinary boring registries and authenticated requests."
   (:require [boring.core :as boring]
+            [org.replikativ.geheimnis.codec :as codec]
             #?(:clj [konserve.secret :as secret]
                :cljs [konserve.secret :as secret :refer [Secret SecretRef]]))
   #?(:clj (:import [konserve.secret Secret SecretRef])))
 
 (def ^:private literal-name "konserve.secret/Secret")
 (def ^:private ref-name "konserve.secret/SecretRef")
+(def ^:private frame-name "konserve.secret/TransportFrame")
+
+(def operations
+  "The requests that may carry literal credentials: creating, deleting and
+   connecting to a store whose access the receiving server does not hold."
+  #{:create-database :delete-database :connect-database})
 
 (defn install
-  "Refuse literal credentials and serialize refs by descriptor."
+  "Refuse literal credentials and serialize refs by descriptor. Refs decode as
+   untrusted (`konserve.secret/data-ref`)."
   [registry]
   (-> registry
       (boring/register-tag 27 Secret secret/refuse-serialization nil)
       (boring/register-record literal-name secret/refuse-serialization)
       (boring/register-tag 27 SecretRef (fn [x] [ref-name (secret/ref-data x)]) nil)
-      (boring/register-record ref-name secret/ref)))
+      (boring/register-record ref-name secret/data-ref)))
 
-(defn- transport-registry [opts]
-  (when-not (and (#{:create-database :delete-database} (:operation opts))
-                 (true? (:encrypted? opts))
-                 (true? (:authenticated? opts)))
-    (throw (ex-info "Secret transport requires an authenticated, encrypted create or delete request."
-                    {:type ::transport-refused})))
+(defn- require-channel! [{:keys [operation encrypted? authenticated?]}]
+  (when-not (and (contains? operations operation)
+                 (true? encrypted?)
+                 (true? authenticated?))
+    (throw (ex-info "Secret transport requires an authenticated, encrypted create, delete or connect request."
+                    {:type ::transport-refused}))))
+
+(defn- transport-registry []
+  ;; Literals travel as UTF-8 bytes, so a decoder without this registry yields
+  ;; a byte array rather than a readable, re-encodable string.
   (-> (install (boring/tag-registry))
-      (boring/register-tag 27 Secret (fn [x] [literal-name [(secret/reveal x)]]) nil)
+      (boring/register-tag 27 Secret (fn [x] [literal-name [(codec/str->bytes (secret/reveal x))]]) nil)
       (boring/register-record literal-name
                               (fn [payload]
                                 (if (and (vector? payload) (= 1 (count payload)))
-                                  (secret/secret (first payload))
+                                  (secret/secret (codec/bytes->str (first payload)))
                                   (throw (ex-info "Invalid Secret transport value." {:type ::invalid-payload})))))))
 
 (defn encode-request
-  "Encode a create/delete request using verified channel facts supplied by the caller.
-   Keep the returned bytes within the request transport."
+  "Encode a create, delete or connect request payload. `opts` holds channel facts the caller
+   has verified on the connection that will carry the bytes: `:operation`, and
+   `:encrypted?` and `:authenticated?` as true. The frame names its operation and
+   decodes only for that operation. Keep the bytes within the request transport."
   [payload opts]
-  (boring/encode payload {:registry (transport-registry opts)}))
+  (require-channel! opts)
+  (boring/encode [frame-name (:operation opts) payload] {:registry (transport-registry)}))
 
 (defn decode-request
-  "Decode a create/delete request using verified channel facts supplied by the caller.
-   Returns credential wrappers without resolving refs."
+  "Decode a create, delete or connect request frame with channel facts verified by the caller.
+   The frame must name the same operation. Returns credential wrappers; refs stay
+   untrusted until the server's allowlist approves them."
   [bytes opts]
-  (let [registry (transport-registry opts)]
-    (try
-      (boring/decode bytes {:registry registry :on-unknown-record :error})
-      (catch #?(:clj Exception :cljs :default) _
-        (throw (ex-info "Invalid Secret transport payload." {:type ::invalid-payload}))))))
+  (require-channel! opts)
+  (let [decoded (try
+                  (boring/decode bytes {:registry (transport-registry) :on-unknown-record :error})
+                  (catch #?(:clj Exception :cljs :default) _
+                    (throw (ex-info "Invalid Secret transport payload." {:type ::invalid-payload}))))]
+    (if (and (vector? decoded) (= 3 (count decoded)) (= frame-name (first decoded)))
+      (let [[_ operation payload] decoded]
+        (when-not (= operation (:operation opts))
+          (throw (ex-info "This Secret transport frame belongs to another operation."
+                          {:type ::operation-mismatch})))
+        payload)
+      (throw (ex-info "Invalid Secret transport payload." {:type ::invalid-payload})))))

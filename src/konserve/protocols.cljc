@@ -273,7 +273,9 @@
     :password :passphrase
     :token :session-token :credentials
     :api-key
-    :jdbcUrl :jdbc-url :connection-uri})
+    :jdbcUrl :jdbc-url :connection-uri
+    ;; Azure Blob Storage: carries the account key.
+    :connection-string})
 
 (defn strip-credentials
   "`config` with every credential key removed, AT EVERY DEPTH.
