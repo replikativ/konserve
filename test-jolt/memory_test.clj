@@ -2,6 +2,8 @@
   (:require [clojure.core.async :as async]
             [clojure.test :refer [deftest is run-tests]]
             [konserve.core :as k]
+            [konserve.secret :as secret]
+            [konserve.secret.cbor :as transport]
             [konserve.impl.mutex :as mutex]))
 
 (deftest public-memory-api
@@ -38,6 +40,18 @@
           (is (not (mutex/held? lock)))
           (finally (k/release-lock store :key)))))
     (is (empty? @(:locks store)))))
+
+(deftest secret-values-on-jolt
+  (let [literal (secret/secret "jolt-password")
+        reference (secret/ref {:file "/credentials/test"})
+        config {:password literal :reference reference}
+        channel {:operation :create-database :encrypted? true :authenticated? true}]
+    (is (= literal (secret/secret "jolt-password")))
+    (is (not= literal (secret/secret "jolt-Password")))
+    (is (= (hash literal) (hash (secret/secret "other"))))
+    (is (= "#<Secret redacted>" (str literal) (pr-str literal)))
+    (is (= literal (read-string "#konserve/secret \"jolt-password\"")))
+    (is (= config (transport/decode-request (transport/encode-request config channel) channel)))))
 
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'memory-test)]

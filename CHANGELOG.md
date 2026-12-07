@@ -4,6 +4,14 @@ All notable, user-visible changes to konserve are documented here.
 
 ## Unreleased
 
+### Added
+- **Redacting store credentials.** Use `konserve.secret/secret` for literal
+  credentials and `konserve.secret/ref` for credentials obtained on demand.
+  Store operations still accept plain strings under known credential keys and
+  log a one-time warning per key. Existing backends receive plain values at
+  dispatch. Data serializers reject literals, and the explicit CBOR transport
+  supports authenticated, encrypted create and delete requests.
+
 ### Changed
 - **A lean JVM classpath.** The ClojureScript compiler and Closure (~25 MB)
   no longer reach JVM consumers: hasch, superv.async, geheimnis and incognito

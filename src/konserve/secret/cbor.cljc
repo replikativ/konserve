@@ -1,8 +1,8 @@
 (ns konserve.secret.cbor
   "Credential handlers for ordinary boring registries and authenticated requests."
   (:require [boring.core :as boring]
-            [konserve.secret :as secret]
-            #?(:cljs [konserve.secret :refer [Secret SecretRef]]))
+            #?(:clj [konserve.secret :as secret]
+               :cljs [konserve.secret :as secret :refer [Secret SecretRef]]))
   #?(:clj (:import [konserve.secret Secret SecretRef])))
 
 (def ^:private literal-name "konserve.secret/Secret")

@@ -1,19 +1,19 @@
 (ns konserve.serializers
   (:require #?@(:jolt [] :clj [[clj-cbor.core :as cbor]
-                                               [clj-cbor.tags.clojure :as cbor-tags]])
+                               [clj-cbor.tags.clojure :as cbor-tags]])
             [boring.core :as boring]
             [clojure.string :as str]
             #?(:jolt [konserve.impl.jolt-fressian :as jf] :clj [clojure.data.fressian :as fress] :cljs [fress.api :as fress])
             [konserve.protocols :refer [PStoreSerializer]]
-            [konserve.secret :as secret]
+            #?(:clj [konserve.secret :as secret]
+               :cljs [konserve.secret :as secret :refer [Secret SecretRef]])
             [konserve.secret.cbor :as secret-cbor]
-            #?@(:cljs [[konserve.secret :refer [Secret SecretRef]]
-                       [fress.reader :as fr]
+            #?@(:cljs [[fress.reader :as fr]
                        [fress.writer :as fw]])
             #?@(:jolt [] :default [[incognito.fressian :refer [incognito-read-handlers incognito-write-handlers]]])
             [incognito.edn :refer [read-string-safe]])
   #?(:clj (:import [konserve.secret Secret SecretRef]))
-  #?(:jolt nil :clj (:import [org.fressian.handlers ReadHandler WriteHandler])))
+  #?@(:jolt [] :clj [(:import [org.fressian.handlers ReadHandler WriteHandler])]))
 
 #?(:jolt nil :clj
    (defrecord CBORSerializer [codec]
@@ -108,7 +108,7 @@
                          ;; Custom handlers must provide this format directly.
                          :cljs (merge custom-write-handlers
                                       (incognito-write-handlers write-handlers)
-                                   secret-fressian-writers))]
+                                      secret-fressian-writers))]
          #?(:clj (let [writer (fress/create-writer bytes :handlers handlers)]
                    (fress/write-object writer val))
             :cljs (fress/write val :handlers handlers))))))
@@ -259,7 +259,7 @@
   preparation."
   [registry handlers]
   (if (seq handlers)
-    (boring/register-records registry (with-boring-names handlers))
+    (secret-cbor/install (boring/register-records registry (with-boring-names handlers)))
     registry))
 
 (def ^:private ^:const registry-cache-size
@@ -366,10 +366,7 @@
   (-deserialize [_ read-handlers s]
     (read-string-safe (assoc @read-handlers 'konserve/secret secret/ref) s))
   (-serialize [_ #?(:clj output-stream :cljs _) _ val]
-    (doseq [x (tree-seq coll? seq val)]
-      (cond
-        (secret/secret? x) (secret/refuse-serialization x)
-        (secret/ref? x) (secret/ref-data x)))
+    (secret/check-edn-data! val)
     #?(:cljs (pr-str val)
        :clj (binding [clojure.core/*out* output-stream]
               (pr val)))))

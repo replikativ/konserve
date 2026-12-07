@@ -169,6 +169,14 @@
   [x]
   (or (descriptor x) (refuse-serialization x)))
 
+(defn check-edn-data!
+  "Reject values that can print only in diagnostic form before writing EDN data."
+  [value]
+  (doseq [x (tree-seq coll? seq value)]
+    (cond
+      (secret? x) (refuse-serialization x)
+      (ref? x) (ref-data x))))
+
 (defn redact
   "Replace Secrets with a diagnostic string and refs with their descriptors."
   [value]
@@ -188,4 +196,4 @@
   "Whether a URI string contains userinfo in its authority."
   [value]
   (and (string? value)
-       (boolean (re-find #"(?i)^[a-z][a-z0-9+.-]*:(?://)?(?:[a-z][a-z0-9+.-]*://)?[^/?#]*@" value))))
+       (boolean (re-find #"(?i)^[a-z][a-z0-9+.-]*:(?:[a-z][a-z0-9+.-]*:)?//[^/?#]*@" value))))
