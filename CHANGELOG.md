@@ -21,8 +21,10 @@ All notable, user-visible changes to konserve are documented here.
   through metadata, exception data and tagged literals; on the JVM also
   reader conditionals and Java collections, and in ClojureScript arrays and
   objects, inherited properties included (Jolt: the portable parts only).
-  It never dereferences, so a secret inside an atom, volatile, delay, future
-  or promise is not caught, and it has no cycle guard, like the printer. A
+  The check never dereferences (the printer still does), so a secret inside
+  an atom, volatile, delay, future or promise is not caught: it is written
+  redacted and cannot be read back. The check has no cycle guard and
+  ignores `*print-length*`. A
   reference that konserve's own codecs (EDN, Fressian, CBOR and the
   transport) read back is untrusted, and `reveal` refuses it until the
   deployment replaces it with one it approves. The `#konserve/secret` reader

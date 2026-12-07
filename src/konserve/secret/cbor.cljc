@@ -52,7 +52,7 @@
                                   (throw (ex-info "Invalid Secret transport value." {:type ::invalid-payload})))))))
 
 (defn encode-request
-  "Encode a create, delete or connect request payload. `opts` holds channel facts the caller
+  "Encode a create, delete, connect or transact request payload. `opts` holds channel facts the caller
    has verified on the connection that will carry the bytes: `:operation`, and
    `:encrypted?` and `:authenticated?` as true. The frame names its operation and
    decodes only for that operation. Keep the bytes within the request transport."
@@ -61,7 +61,7 @@
   (boring/encode [frame-name (:operation opts) payload] {:registry (transport-registry)}))
 
 (defn decode-request
-  "Decode a create, delete or connect request frame with channel facts verified by the caller.
+  "Decode a create, delete, connect or transact request frame with channel facts verified by the caller.
    The frame must name the same operation. Returns credential wrappers; refs stay
    untrusted until the server's allowlist approves them."
   [bytes opts]

@@ -89,7 +89,12 @@
       (is (not (secret/trusted-ref? (:token decoded)))))
     (testing "a frame decodes only for the operation it names"
       (is (= ::transport/operation-mismatch
-             (error-type #(transport/decode-request frame (assoc opts :operation :delete-database))))))
+             (error-type #(transport/decode-request frame (assoc opts :operation :delete-database)))))
+      (let [tx-opts (assoc opts :operation :transact)
+            tx-frame (transport/encode-request payload tx-opts)]
+        (is (= (:password payload) (:password (transport/decode-request tx-frame tx-opts))))
+        (is (= ::transport/operation-mismatch
+               (error-type #(transport/decode-request tx-frame opts))))))
     (testing "ordinary and bare decoders never yield the plaintext as a string"
       (is (= ::secret/serialization-refused
              (error-type #(unserialize (serializers/boring-serializer) frame))))
@@ -132,7 +137,11 @@
              (p/strip-credentials {:backend :memory k "fixture" :nested {k "fixture"}})))
       (reset! received [])
       (store/connect-store {:backend ::legacy :id (random-uuid) k "fixture"} {:sync? true})
-      (is (= "fixture" (get (first @received) k))))))
+      (is (= "fixture" (get (first @received) k)))))
+  (testing "credentials inside a list reach a legacy backend as strings"
+    (reset! received [])
+    (store/connect-store {:backend ::legacy :id (random-uuid) :servers (list {:password "fixture"})} {:sync? true})
+    (is (= "fixture" (-> @received first :servers first :password)))))
 
 #?(:cljs
    (deftest async-resolution-errors-arrive-on-the-channel
@@ -254,7 +263,10 @@
          (is (= ::secret/serialization-refused
                 (error-type #(secret/check-edn-data! {:a (reader-conditional (list :clj s) false)}))))
          (testing "references are not dereferenced, so the check cannot block"
-           (is (nil? (deref (future (secret/check-edn-data! {:p (promise)})) 5000 ::blocked))))))
+           (let [derefs (atom 0)
+                 ref (reify clojure.lang.IDeref (deref [_] (swap! derefs inc) (secret/secret "x")))]
+             (is (nil? (secret/check-edn-data! {:r ref})))
+             (is (zero? @derefs))))))
     #?(:cljs
        (do
          (is (= ::secret/serialization-refused

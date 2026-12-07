@@ -258,6 +258,7 @@
                              config config)
     (vector? config) (mapv #(reveal-outside-encryption % f) config)
     (set? config) (into #{} (map #(reveal-outside-encryption % f)) config)
+    (seq? config) (apply list (map #(reveal-outside-encryption % f) config))
     :else (f config)))
 
 (defn- legacy-backend? [operation backend]
