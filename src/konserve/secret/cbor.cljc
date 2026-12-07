@@ -12,8 +12,9 @@
 
 (def operations
   "The requests that may carry literal credentials: creating, deleting and
-   connecting to a store whose access the receiving server does not hold."
-  #{:create-database :delete-database :connect-database})
+   connecting to a store, and writing to one, when the receiving server does
+   not hold its access."
+  #{:create-database :delete-database :connect-database :transact})
 
 (defn install
   "Refuse literal credentials and serialize refs by descriptor. Refs decode as
@@ -29,7 +30,7 @@
   (when-not (and (contains? operations operation)
                  (true? encrypted?)
                  (true? authenticated?))
-    (throw (ex-info "Secret transport requires an authenticated, encrypted create, delete or connect request."
+    (throw (ex-info "Secret transport requires an authenticated, encrypted create, delete, connect or transact request."
                     {:type ::transport-refused}))))
 
 (defn- byte-payload? [payload]

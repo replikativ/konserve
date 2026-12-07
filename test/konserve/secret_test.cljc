@@ -100,7 +100,7 @@
             forged (boring/encode ["konserve.secret/TransportFrame" :create-database (select-keys payload [:password])]
                                   {:registry registry})]
         (is (= ::transport/invalid-payload (error-type #(transport/decode-request forged opts))))))
-    (doseq [changed [{:authenticated? false} {:encrypted? false} {:operation :transact}]]
+    (doseq [changed [{:authenticated? false} {:encrypted? false} {:operation :query}]]
       (is (= ::transport/transport-refused
              (error-type #(transport/encode-request payload (merge opts changed)))))
       (is (= ::transport/transport-refused

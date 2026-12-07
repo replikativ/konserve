@@ -29,7 +29,7 @@ All notable, user-visible changes to konserve are documented here.
   makes trusted references, so it is for the deployment's own configuration:
   ClojureScript no longer registers it globally, so pass it to
   `edn/read-string` in `:readers`. The CBOR transport carries literals only
-  in create, delete and connect request frames bound to their operation. The
+  in create, delete, connect and transact request frames bound to their operation. The
   channel facts it checks (authenticated, encrypted) are supplied by the
   caller, which must have verified them on the connection. Encryption
   keys stay wrapped until konserve's encryptor uses them, and the AES-GCM
