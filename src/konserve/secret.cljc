@@ -265,6 +265,16 @@
   [x]
   (or (descriptor x) (refuse-serialization x)))
 
+#?(:jolt nil
+   :clj
+   (defn- realized-deref?
+     "A reference whose value the printer shows: an atom, var or agent, or a
+      delay, future or promise once realized."
+     [x]
+     (and (instance? clojure.lang.IDeref x)
+          (or (not (instance? clojure.lang.IPending x))
+              (realized? x)))))
+
 (defn- printed-children
   "What the printer may write for x besides x itself: collection elements
    (Java maps and collections on the JVM), a tagged literal's form, metadata
@@ -274,12 +284,16 @@
             (coll? x) (seq x)
             (tagged-literal? x) [(:form x)]
             #?@(:cljs [(array? x) (seq x)
-                       (object? x) (seq (js/Object.values x))])
+                       ;; js-keys enumerates inherited properties too, as the
+                       ;; printer does.
+                       (object? x) (map #(unchecked-get x %) (js-keys x))])
             #?@(:jolt []
                 :clj [(instance? java.util.Map x)
                       (mapcat (fn [^java.util.Map$Entry e] [(.getKey e) (.getValue e)])
                               (.entrySet ^java.util.Map x))
-                      (instance? java.util.Collection x) (seq x)]))
+                      (instance? java.util.Collection x) (seq x)
+                      (reader-conditional? x) [(:form x)]
+                      (realized-deref? x) [@x]]))
           (when-let [m (meta x)] [m])
           (when-let [d (ex-data x)] [d])
           (when-let [c (ex-cause x)] [c])))
@@ -287,12 +301,15 @@
 (defn- printed-branch? [x]
   (or (coll? x) (tagged-literal? x)
       #?(:jolt false
-         :clj (or (instance? java.util.Map x) (instance? java.util.Collection x))
+         :clj (or (instance? java.util.Map x) (instance? java.util.Collection x)
+                  (reader-conditional? x) (realized-deref? x))
          :cljs (or (array? x) (object? x)))
       (meta x) (ex-data x) (ex-cause x)))
 
 (defn check-edn-data!
-  "Reject values that can print only in diagnostic form before writing EDN data."
+  "Reject values that can print only in diagnostic form before writing EDN data.
+   Walks what the printer walks; a mutable collection that contains itself
+   would not terminate here, as it would not when printed."
   [value]
   (doseq [x (tree-seq printed-branch? printed-children value)]
     (cond

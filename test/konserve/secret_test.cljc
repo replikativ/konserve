@@ -124,6 +124,26 @@
   (swap! received conj config)
   nil)
 
+(deftest added-credential-keys-wrap-dispatch-and-strip
+  (doseq [k [:account-key :sas-token :client-secret :credential]]
+    (testing (str k)
+      (is (secret/secret? (get (store/wrap-credentials {:backend :memory k "fixture"}) k)))
+      (is (= {:backend :memory :nested {}}
+             (p/strip-credentials {:backend :memory k "fixture" :nested {k "fixture"}})))
+      (reset! received [])
+      (store/connect-store {:backend ::legacy :id (random-uuid) k "fixture"} {:sync? true})
+      (is (= "fixture" (get (first @received) k))))))
+
+#?(:cljs
+   (deftest async-resolution-errors-arrive-on-the-channel
+     (clojure.test/async
+      done
+      (async/go
+        (let [cfg {:backend ::legacy :id (random-uuid) :password (secret/data-ref {:env "HOME"})}
+              result (async/<! (store/connect-store cfg {:sync? false}))]
+          (is (= ::secret/ref-not-approved (:type (ex-data result))))
+          (done))))))
+
 (deftest legacy-backends-keep-encryption-wrapped-and-refuse-untrusted-refs
   (let [opts {:sync? true}
         key-secret (secret/secret "aes-key")
@@ -166,6 +186,17 @@
          (spit f (apply str (repeat (inc secret/max-file-bytes) "x")))
          (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file (str f)})))))
          (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file "/dev/null"})))))
+         (testing "a size the file system understates still reads"
+           (let [proc (java.io.File. "/proc/self/status")]
+             (when (and (.exists proc) (zero? (.length proc)))
+               (is (pos? (count (secret/reveal (secret/ref {:file (str proc)}))))))))
+         (testing "a FIFO is refused without blocking"
+           (let [fifo (java.io.File. dir (str "konserve-fifo-" (random-uuid)))]
+             (try
+               (when (zero? (.waitFor (.start (ProcessBuilder. ["mkfifo" (str fifo)]))))
+                 (is (= ::secret/resolution-failed
+                        (deref (future (error-type #(secret/reveal (secret/ref {:file (str fifo)})))) 5000 ::blocked))))
+               (finally (.delete fifo)))))
          (finally (.delete f)))))
   #?(:cljs
      (when (exists? js/require)
@@ -182,6 +213,11 @@
            (is (= secret/max-file-bytes (count (secret/reveal (secret/ref {:file f})))))
            (.writeFileSync fs f (apply str (repeat (inc secret/max-file-bytes) "x")))
            (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file f})))))
+           (testing "a FIFO is refused before it is opened"
+             (let [fifo (.join path dir "fifo")]
+               (when (try (.execFileSync (js/require "child_process") "mkfifo" #js [fifo]) true
+                          (catch :default _ false))
+                 (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file fifo}))))))))
            (testing "a device is refused before it is read"
              (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file "/dev/zero"}))))))
            (testing "a file whose reported size understates its content is still bounded"
@@ -209,8 +245,17 @@
     #?(:clj
        (is (= ::secret/serialization-refused
               (error-type #(secret/check-edn-data! (java.util.ArrayList. [s]))))))
+    #?(:clj
+       (do
+         (is (= ::secret/serialization-refused
+                (error-type #(secret/check-edn-data! {:a (reader-conditional (list :clj s) false)}))))
+         (is (= ::secret/serialization-refused
+                (error-type #(secret/check-edn-data! {:a (atom {:p s})}))))
+         (is (nil? (secret/check-edn-data! {:d (delay (secret/secret "unrealized"))})))))
     #?(:cljs
        (do
+         (is (= ::secret/serialization-refused
+                (error-type #(secret/check-edn-data! {:i (js/Object.create (js-obj "password" s))}))))
          (is (= ::secret/serialization-refused
                 (error-type #(secret/check-edn-data! {:a (array 1 s)}))))
          (is (= ::secret/serialization-refused

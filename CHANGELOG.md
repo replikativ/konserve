@@ -8,14 +8,20 @@ All notable, user-visible changes to konserve are documented here.
 - **Redacting store credentials.** Use `konserve.secret/secret` for literal
   credentials and `konserve.secret/ref` for credentials obtained on demand
   (`{:env ...}`, a local `{:file ...}`, or a function). A `{:file ...}`
-  reference reads a regular file of at most 64 KiB on the JVM and Node; Jolt
-  reads it with `slurp`, without those checks. Store operations still accept
+  reference reads at most 64 KiB of a regular file, following symlinks. Node
+  checks the type on the opened descriptor; the JVM checks the path and then
+  opens it, so a path replaced in between is not caught. Jolt reads it with
+  `slurp`, without either check. Store operations still accept
   plain strings under known credential keys (now including Azure's
-  `:connection-string`, `:account-key`, `:sas-token` and `:client-secret`) and
+  `:connection-string`, `:account-key`, `:sas-token` and `:client-secret`,
+  and `:credential`) and
   log a one-time warning per key. Konserve's own serializers reject literals
   and function-backed references, and write descriptor-backed references as
-  their descriptor; the EDN serializer also checks metadata, exception data,
-  tagged literals, and Java or JavaScript collections it would print. A
+  their descriptor; the EDN serializer also checks what the printer reaches
+  through metadata, exception data, tagged literals and reader conditionals,
+  realized references (atoms, delays), Java collections, and JavaScript
+  arrays and objects, inherited properties included. It has no cycle guard,
+  like the printer. A
   reference that konserve's own codecs (EDN, Fressian, CBOR and the
   transport) read back is untrusted, and `reveal` refuses it until the
   deployment replaces it with one it approves. The `#konserve/secret` reader
@@ -27,6 +33,8 @@ All notable, user-visible changes to konserve are documented here.
   caller, which must have verified them on the connection. Encryption
   keys stay wrapped until konserve's encryptor uses them, and the AES-GCM
   encryptor keeps its key out of printable and enumerable fields.
+- **Limit: a legacy AES key that is not a string stays as it is**, since
+  wrapping it would change the key the legacy encryptor derives.
 - **Limit: backends that have not adopted the type still see plain strings.**
   For them, konserve reveals credentials just before dispatch. Their own
   diagnostics then still expose those values as before: the Redis URI in
