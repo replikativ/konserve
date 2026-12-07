@@ -266,14 +266,18 @@
   (or (descriptor x) (refuse-serialization x)))
 
 #?(:jolt nil
-   :clj
-   (defn- realized-deref?
-     "A reference whose value the printer shows: an atom, var or agent, or a
-      delay, future or promise once realized."
+   :default
+   (defn- deref-value
+     "What the printer shows of a reference, as a one-element seq: an atom,
+      agent or volatile, or a delay, future or promise once realized and not
+      failed. A var prints its name, not its value."
      [x]
-     (and (instance? clojure.lang.IDeref x)
-          (or (not (instance? clojure.lang.IPending x))
-              (realized? x)))))
+     (when (and #?(:clj (instance? clojure.lang.IDeref x) :cljs (satisfies? IDeref x))
+                (not (var? x))
+                (or (not #?(:clj (instance? clojure.lang.IPending x) :cljs (satisfies? IPending x)))
+                    (realized? x)))
+       (try [@x]
+            (catch #?(:clj Throwable :cljs :default) _ nil)))))
 
 (defn- printed-children
   "What the printer may write for x besides x itself: collection elements
@@ -286,14 +290,15 @@
             #?@(:cljs [(array? x) (seq x)
                        ;; js-keys enumerates inherited properties too, as the
                        ;; printer does.
-                       (object? x) (map #(unchecked-get x %) (js-keys x))])
+                       (object? x) (map #(unchecked-get x %) (js-keys x))
+                       (satisfies? IDeref x) (deref-value x)])
             #?@(:jolt []
                 :clj [(instance? java.util.Map x)
                       (mapcat (fn [^java.util.Map$Entry e] [(.getKey e) (.getValue e)])
                               (.entrySet ^java.util.Map x))
                       (instance? java.util.Collection x) (seq x)
                       (reader-conditional? x) [(:form x)]
-                      (realized-deref? x) [@x]]))
+                      (instance? clojure.lang.IDeref x) (deref-value x)]))
           (when-let [m (meta x)] [m])
           (when-let [d (ex-data x)] [d])
           (when-let [c (ex-cause x)] [c])))
@@ -302,8 +307,8 @@
   (or (coll? x) (tagged-literal? x)
       #?(:jolt false
          :clj (or (instance? java.util.Map x) (instance? java.util.Collection x)
-                  (reader-conditional? x) (realized-deref? x))
-         :cljs (or (array? x) (object? x)))
+                  (reader-conditional? x) (instance? clojure.lang.IDeref x))
+         :cljs (or (array? x) (object? x) (satisfies? IDeref x)))
       (meta x) (ex-data x) (ex-cause x)))
 
 (defn check-edn-data!

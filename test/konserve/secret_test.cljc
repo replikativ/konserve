@@ -139,10 +139,13 @@
      (clojure.test/async
       done
       (async/go
-        (let [cfg {:backend ::legacy :id (random-uuid) :password (secret/data-ref {:env "HOME"})}
-              result (async/<! (store/connect-store cfg {:sync? false}))]
-          (is (= ::secret/ref-not-approved (:type (ex-data result))))
-          (done))))))
+        (try
+          (let [cfg {:backend ::legacy :id (random-uuid) :password (secret/data-ref {:env "HOME"})}
+                result (async/<! (store/connect-store cfg {:sync? false}))]
+            (is (= ::secret/ref-not-approved (:type (ex-data result)))))
+          (catch :default e
+            (is (nil? e)))
+          (finally (done)))))))
 
 (deftest legacy-backends-keep-encryption-wrapped-and-refuse-untrusted-refs
   (let [opts {:sync? true}
@@ -193,7 +196,8 @@
          (testing "a FIFO is refused without blocking"
            (let [fifo (java.io.File. dir (str "konserve-fifo-" (random-uuid)))]
              (try
-               (when (zero? (.waitFor (.start (ProcessBuilder. ["mkfifo" (str fifo)]))))
+               (when (try (zero? (.waitFor (.start (ProcessBuilder. ["mkfifo" (str fifo)]))))
+                          (catch java.io.IOException _ false))
                  (is (= ::secret/resolution-failed
                         (deref (future (error-type #(secret/reveal (secret/ref {:file (str fifo)})))) 5000 ::blocked))))
                (finally (.delete fifo)))))
@@ -251,11 +255,19 @@
                 (error-type #(secret/check-edn-data! {:a (reader-conditional (list :clj s) false)}))))
          (is (= ::secret/serialization-refused
                 (error-type #(secret/check-edn-data! {:a (atom {:p s})}))))
-         (is (nil? (secret/check-edn-data! {:d (delay (secret/secret "unrealized"))})))))
+         (is (nil? (secret/check-edn-data! {:d (delay (secret/secret "unrealized"))})))
+         (is (nil? (secret/check-edn-data! {:v #'secret/secret})))
+         (let [failed (delay (throw (ex-info "failed" {})))]
+           (try @failed (catch Exception _ nil))
+           (is (nil? (secret/check-edn-data! {:d failed}))))))
     #?(:cljs
        (do
          (is (= ::secret/serialization-refused
                 (error-type #(secret/check-edn-data! {:i (js/Object.create (js-obj "password" s))}))))
+         (is (= ::secret/serialization-refused
+                (error-type #(secret/check-edn-data! {:a (atom {:p s})}))))
+         (is (= ::secret/serialization-refused
+                (error-type #(secret/check-edn-data! {:v (volatile! s)}))))
          (is (= ::secret/serialization-refused
                 (error-type #(secret/check-edn-data! {:a (array 1 s)}))))
          (is (= ::secret/serialization-refused

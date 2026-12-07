@@ -8,7 +8,7 @@ All notable, user-visible changes to konserve are documented here.
 - **Redacting store credentials.** Use `konserve.secret/secret` for literal
   credentials and `konserve.secret/ref` for credentials obtained on demand
   (`{:env ...}`, a local `{:file ...}`, or a function). A `{:file ...}`
-  reference reads at most 64 KiB of a regular file, following symlinks. Node
+  reference accepts a regular file of up to 64 KiB, following symlinks. Node
   checks the type on the opened descriptor; the JVM checks the path and then
   opens it, so a path replaced in between is not caught. Jolt reads it with
   `slurp`, without either check. Store operations still accept
@@ -19,7 +19,8 @@ All notable, user-visible changes to konserve are documented here.
   and function-backed references, and write descriptor-backed references as
   their descriptor; the EDN serializer also checks what the printer reaches
   through metadata, exception data, tagged literals and reader conditionals,
-  realized references (atoms, delays), Java collections, and JavaScript
+  realized references (atoms, volatiles, realized delays; not vars), Java
+  collections, and JavaScript
   arrays and objects, inherited properties included. It has no cycle guard,
   like the printer. A
   reference that konserve's own codecs (EDN, Fressian, CBOR and the
@@ -39,8 +40,9 @@ All notable, user-visible changes to konserve are documented here.
   For them, konserve reveals credentials just before dispatch. Their own
   diagnostics then still expose those values as before: the Redis URI in
   exception messages, S3 and DynamoDB configs in exception data, and the JDBC
-  spec in its printable record and pool id. Each backend closes this when it
-  adopts `konserve.secret`.
+  spec in its printable record and pool id. Adopting `konserve.secret` in
+  each backend must also fix its diagnostics and credential-derived cache
+  keys.
 
 ### Changed
 - **`AESGCMEncryptor` is a type, not a record.** It keeps its key out of
