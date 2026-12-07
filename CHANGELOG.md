@@ -15,11 +15,16 @@ All notable, user-visible changes to konserve are documented here.
   log a one-time warning per key. Konserve's own serializers reject literals
   and function-backed references, and write descriptor-backed references as
   their descriptor; the EDN serializer also checks metadata, exception data,
-  tagged literals and Java collections it would print. A reference read back
-  from data is untrusted, and `reveal` refuses it until the deployment
-  replaces it with one it approves. The CBOR transport carries literals only
-  in create, delete and connect request frames bound to their operation, for
-  a caller that has verified an authenticated, encrypted channel. Encryption
+  tagged literals, and Java or JavaScript collections it would print. A
+  reference that konserve's own codecs (EDN, Fressian, CBOR and the
+  transport) read back is untrusted, and `reveal` refuses it until the
+  deployment replaces it with one it approves. The `#konserve/secret` reader
+  makes trusted references, so it is for the deployment's own configuration:
+  ClojureScript no longer registers it globally, so pass it to
+  `edn/read-string` in `:readers`. The CBOR transport carries literals only
+  in create, delete and connect request frames bound to their operation. The
+  channel facts it checks (authenticated, encrypted) are supplied by the
+  caller, which must have verified them on the connection. Encryption
   keys stay wrapped until konserve's encryptor uses them, and the AES-GCM
   encryptor keeps its key out of printable and enumerable fields.
 - **Limit: backends that have not adopted the type still see plain strings.**
@@ -30,6 +35,10 @@ All notable, user-visible changes to konserve are documented here.
   adopts `konserve.secret`.
 
 ### Changed
+- **`AESGCMEncryptor` is a type, not a record.** It keeps its key out of
+  printable and enumerable fields, so `map->AESGCMEncryptor` is gone and
+  `->AESGCMEncryptor` takes a key function. Build encryptors with
+  `aes-gcm-encryptor`.
 - **A lean JVM classpath.** The ClojureScript compiler and Closure (~25 MB)
   no longer reach JVM consumers: hasch, superv.async, geheimnis and incognito
   dropped it from their runtime dependencies, and it is excluded from the

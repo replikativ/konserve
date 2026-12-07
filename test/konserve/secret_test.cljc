@@ -41,9 +41,12 @@
     (is (= r (secret/ref {:env "DATABASE_PASSWORD"})))
     (is (not= r (secret/ref {:file "DATABASE_PASSWORD"})))
     (is (= (hash r) (hash (secret/ref {:file "different"}))))
-    (is (= s (#?(:clj read-string :cljs edn/read-string)
+    (is (= s (#?(:clj read-string :cljs #(edn/read-string {:readers {'konserve/secret secret/read-secret}} %))
               (str "#konserve/secret " (pr-str value)))))
-    (is (= r (#?(:clj read-string :cljs edn/read-string) (pr-str r))))
+    (is (= r (#?(:clj read-string :cljs #(edn/read-string {:readers {'konserve/secret secret/read-secret}} %)) (pr-str r))))
+    #?(:cljs
+       (testing "ClojureScript's reader does not make trusted references unless asked"
+         (is (thrown? js/Error (edn/read-string (pr-str r))))))
     (is (thrown? #?(:clj Exception :cljs js/Error) (edn/read-string (pr-str s))))))
 
 (defn- serialize [serializer v]
@@ -91,6 +94,12 @@
       (is (= ::secret/serialization-refused
              (error-type #(unserialize (serializers/boring-serializer) frame))))
       (is (not (str/includes? (pr-str (boring/decode frame)) "test-pw"))))
+    (testing "a literal whose payload is not bytes is refused"
+      (let [registry (boring/register-tag (boring/tag-registry) 27 #?(:clj konserve.secret.Secret :cljs secret/Secret)
+                                          (fn [_] ["konserve.secret/Secret" ["test-pw"]]) nil)
+            forged (boring/encode ["konserve.secret/TransportFrame" :create-database (select-keys payload [:password])]
+                                  {:registry registry})]
+        (is (= ::transport/invalid-payload (error-type #(transport/decode-request forged opts))))))
     (doseq [changed [{:authenticated? false} {:encrypted? false} {:operation :transact}]]
       (is (= ::transport/transport-refused
              (error-type #(transport/encode-request payload (merge opts changed)))))
@@ -152,8 +161,11 @@
          (spit f "file-credential")
          (is (= "file-credential" (secret/reveal (secret/ref {:file (str f)}))))
          (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file (str dir)})))))
+         (spit f (apply str (repeat secret/max-file-bytes "x")))
+         (is (= secret/max-file-bytes (count (secret/reveal (secret/ref {:file (str f)})))))
          (spit f (apply str (repeat (inc secret/max-file-bytes) "x")))
          (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file (str f)})))))
+         (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file "/dev/null"})))))
          (finally (.delete f)))))
   #?(:cljs
      (when (exists? js/require)
@@ -166,15 +178,19 @@
            (.writeFileSync fs f "file-credential")
            (is (= "file-credential" (secret/reveal (secret/ref {:file f}))))
            (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file dir})))))
+           (.writeFileSync fs f (apply str (repeat secret/max-file-bytes "x")))
+           (is (= secret/max-file-bytes (count (secret/reveal (secret/ref {:file f})))))
            (.writeFileSync fs f (apply str (repeat (inc secret/max-file-bytes) "x")))
            (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file f})))))
+           (testing "a device is refused before it is read"
+             (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file "/dev/zero"}))))))
            (testing "a file whose reported size understates its content is still bounded"
              (when (.existsSync fs "/proc/self/maps")
                (is (zero? (.-size (.statSync fs "/proc/self/maps"))))
                (let [r (try {:value (secret/reveal (secret/ref {:file "/proc/self/maps"}))}
                             (catch :default e {:type (:type (ex-data e))}))]
                  (is (or (= ::secret/resolution-failed (:type r))
-                         (<= (count (:value r)) secret/max-file-bytes))))))
+                         (<= (.byteLength js/Buffer (:value r) "utf8") secret/max-file-bytes))))))
            (finally (.rmSync fs dir #js {:recursive true})))))))
 
 (deftest edn-check-covers-metadata-and-exception-data
@@ -193,6 +209,12 @@
     #?(:clj
        (is (= ::secret/serialization-refused
               (error-type #(secret/check-edn-data! (java.util.ArrayList. [s]))))))
+    #?(:cljs
+       (do
+         (is (= ::secret/serialization-refused
+                (error-type #(secret/check-edn-data! {:a (array 1 s)}))))
+         (is (= ::secret/serialization-refused
+                (error-type #(secret/check-edn-data! {:o (js-obj "password" s)}))))))
     (is (nil? (secret/check-edn-data! (with-meta [1] {:ok true}))))))
 
 (deftest raw-aes-gcm-keys-and-azure-connection-strings-are-wrapped

@@ -2,12 +2,15 @@
   "Credentials that redact in diagnostics and require explicit access.
 
    Read `#konserve/secret` at runtime, from configuration files through
-   `clojure.edn/read-string` with this reader, not as a literal in source code:
-   AOT compilation cannot embed a Secret's closure, and ClojureScript cannot
-   emit the value at compile time."
+   `clojure.edn/read-string` with `{:readers {'konserve/secret read-secret}}`,
+   not as a literal in source code: AOT compilation cannot embed a Secret's
+   closure, and ClojureScript cannot emit the value at compile time. The reader
+   makes trusted references, so pass it only when reading the deployment's
+   own configuration, never untrusted data. ClojureScript does not register it
+   globally; on the JVM, `data_readers.cljc` makes it available to
+   `clojure.core/read`, which is not for untrusted data either."
   (:refer-clojure :exclude [ref])
-  (:require [clojure.walk :as walk]
-            #?(:cljs [cljs.reader :as reader])))
+  (:require [clojure.walk :as walk]))
 
 (def ^:private redacted "#<Secret redacted>")
 
@@ -187,7 +190,13 @@
 #?(:cljs
    (defn- read-local-file [path]
      (let [fs (js/require "fs")
-           fd (.openSync fs path "r")]
+           ;; Refuse a FIFO or device before opening it, and open without
+           ;; blocking in case the path changed in between; the descriptor's
+           ;; own type is checked again below.
+           _ (when-not (.isFile (.statSync fs path))
+               (throw (ex-info "Not a regular file." {})))
+           fd (.openSync fs path (bit-or (.. fs -constants -O_RDONLY)
+                                         (or (.. fs -constants -O_NONBLOCK) 0)))]
        (try
          (when-not (.isFile (.fstatSync fs fd))
            (throw (ex-info "Not a regular file." {})))
@@ -245,8 +254,6 @@
   [form]
   (if (map? form) (ref form) (secret form)))
 
-#?(:cljs (reader/register-tag-parser! 'konserve/secret read-secret))
-
 (defn refuse-serialization
   "Reject a literal or an in-process reference on a data channel."
   [_]
@@ -266,6 +273,8 @@
   (concat (cond
             (coll? x) (seq x)
             (tagged-literal? x) [(:form x)]
+            #?@(:cljs [(array? x) (seq x)
+                       (object? x) (seq (js/Object.values x))])
             #?@(:jolt []
                 :clj [(instance? java.util.Map x)
                       (mapcat (fn [^java.util.Map$Entry e] [(.getKey e) (.getValue e)])
@@ -279,7 +288,7 @@
   (or (coll? x) (tagged-literal? x)
       #?(:jolt false
          :clj (or (instance? java.util.Map x) (instance? java.util.Collection x))
-         :cljs false)
+         :cljs (or (array? x) (object? x)))
       (meta x) (ex-data x) (ex-cause x)))
 
 (defn check-edn-data!
