@@ -30,7 +30,7 @@
        IEquiv
        (-equiv [_ other]
                (and (instance? Secret other)
-                    (same-value? (value-fn) ((.-value-fn other)))))
+                    (same-value? (value-fn) ((.-value-fn ^Secret other)))))
        IHash
        (-hash [_] 16387)]
       :clj
@@ -55,7 +55,7 @@
        (-pr-writer [_ writer _] (-write writer (ref-text source)))
        IEquiv
        (-equiv [_ other]
-               (and (instance? SecretRef other) (= source (.-source other))))
+               (and (instance? SecretRef other) (= source (.-source ^SecretRef other))))
        IHash
        (-hash [_] 16391)]
       :clj
