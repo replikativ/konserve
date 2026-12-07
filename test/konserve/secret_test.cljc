@@ -253,21 +253,13 @@
        (do
          (is (= ::secret/serialization-refused
                 (error-type #(secret/check-edn-data! {:a (reader-conditional (list :clj s) false)}))))
-         (is (= ::secret/serialization-refused
-                (error-type #(secret/check-edn-data! {:a (atom {:p s})}))))
-         (is (nil? (secret/check-edn-data! {:d (delay (secret/secret "unrealized"))})))
-         (is (nil? (secret/check-edn-data! {:v #'secret/secret})))
-         (let [failed (delay (throw (ex-info "failed" {})))]
-           (try @failed (catch Exception _ nil))
-           (is (nil? (secret/check-edn-data! {:d failed}))))))
+         (testing "references are not dereferenced, so the check cannot block"
+           (is (nil? (deref (future (secret/check-edn-data! {:p (promise)})) 5000 ::blocked))))))
     #?(:cljs
        (do
          (is (= ::secret/serialization-refused
                 (error-type #(secret/check-edn-data! {:i (js/Object.create (js-obj "password" s))}))))
-         (is (= ::secret/serialization-refused
-                (error-type #(secret/check-edn-data! {:a (atom {:p s})}))))
-         (is (= ::secret/serialization-refused
-                (error-type #(secret/check-edn-data! {:v (volatile! s)}))))
+
          (is (= ::secret/serialization-refused
                 (error-type #(secret/check-edn-data! {:a (array 1 s)}))))
          (is (= ::secret/serialization-refused

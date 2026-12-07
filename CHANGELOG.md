@@ -18,11 +18,11 @@ All notable, user-visible changes to konserve are documented here.
   log a one-time warning per key. Konserve's own serializers reject literals
   and function-backed references, and write descriptor-backed references as
   their descriptor; the EDN serializer also checks what the printer reaches
-  through metadata, exception data, tagged literals and reader conditionals,
-  realized references (atoms, volatiles, realized delays; not vars), Java
-  collections, and JavaScript
-  arrays and objects, inherited properties included. It has no cycle guard,
-  like the printer. A
+  through metadata, exception data and tagged literals; on the JVM also
+  reader conditionals and Java collections, and in ClojureScript arrays and
+  objects, inherited properties included (Jolt: the portable parts only).
+  It never dereferences, so a secret inside an atom, volatile, delay, future
+  or promise is not caught, and it has no cycle guard, like the printer. A
   reference that konserve's own codecs (EDN, Fressian, CBOR and the
   transport) read back is untrusted, and `reveal` refuses it until the
   deployment replaces it with one it approves. The `#konserve/secret` reader

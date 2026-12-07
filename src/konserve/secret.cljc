@@ -265,20 +265,6 @@
   [x]
   (or (descriptor x) (refuse-serialization x)))
 
-#?(:jolt nil
-   :default
-   (defn- deref-value
-     "What the printer shows of a reference, as a one-element seq: an atom,
-      agent or volatile, or a delay, future or promise once realized and not
-      failed. A var prints its name, not its value."
-     [x]
-     (when (and #?(:clj (instance? clojure.lang.IDeref x) :cljs (satisfies? IDeref x))
-                (not (var? x))
-                (or (not #?(:clj (instance? clojure.lang.IPending x) :cljs (satisfies? IPending x)))
-                    (realized? x)))
-       (try [@x]
-            (catch #?(:clj Throwable :cljs :default) _ nil)))))
-
 (defn- printed-children
   "What the printer may write for x besides x itself: collection elements
    (Java maps and collections on the JVM), a tagged literal's form, metadata
@@ -290,15 +276,13 @@
             #?@(:cljs [(array? x) (seq x)
                        ;; js-keys enumerates inherited properties too, as the
                        ;; printer does.
-                       (object? x) (map #(unchecked-get x %) (js-keys x))
-                       (satisfies? IDeref x) (deref-value x)])
+                       (object? x) (map #(unchecked-get x %) (js-keys x))])
             #?@(:jolt []
                 :clj [(instance? java.util.Map x)
                       (mapcat (fn [^java.util.Map$Entry e] [(.getKey e) (.getValue e)])
                               (.entrySet ^java.util.Map x))
                       (instance? java.util.Collection x) (seq x)
-                      (reader-conditional? x) [(:form x)]
-                      (instance? clojure.lang.IDeref x) (deref-value x)]))
+                      (reader-conditional? x) [(:form x)]]))
           (when-let [m (meta x)] [m])
           (when-let [d (ex-data x)] [d])
           (when-let [c (ex-cause x)] [c])))
@@ -307,13 +291,15 @@
   (or (coll? x) (tagged-literal? x)
       #?(:jolt false
          :clj (or (instance? java.util.Map x) (instance? java.util.Collection x)
-                  (reader-conditional? x) (instance? clojure.lang.IDeref x))
-         :cljs (or (array? x) (object? x) (satisfies? IDeref x)))
+                  (reader-conditional? x))
+         :cljs (or (array? x) (object? x)))
       (meta x) (ex-data x) (ex-cause x)))
 
 (defn check-edn-data!
   "Reject values that can print only in diagnostic form before writing EDN data.
-   Walks what the printer walks; a mutable collection that contains itself
+   Walks the data the printer walks, but never dereferences: a secret inside
+   an atom, volatile, delay, future or promise is not caught, since reading
+   one can block or run code. A mutable collection that contains itself
    would not terminate here, as it would not when printed."
   [value]
   (doseq [x (tree-seq printed-branch? printed-children value)]
