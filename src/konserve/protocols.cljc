@@ -1,5 +1,6 @@
 (ns konserve.protocols
-  (:require [clojure.walk])
+  (:require [clojure.walk]
+            [konserve.secret :as secret])
   #?(:cljs (:refer-clojure :exclude [-dissoc])))
 
 (defprotocol PEDNKeyValueStore
@@ -293,7 +294,8 @@
    (fn [x]
      (if (map? x)
        (cond-> (apply dissoc x credential-keys)
-         (map? (:encryptor x)) (update :encryptor dissoc :key))
+         (map? (:encryptor x)) (update :encryptor dissoc :key)
+         (or (secret/credential? (:uri x)) (secret/uri-userinfo? (:uri x))) (dissoc :uri))
        x))
    config))
 

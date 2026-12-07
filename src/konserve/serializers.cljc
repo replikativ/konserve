@@ -1,11 +1,19 @@
 (ns konserve.serializers
-  (:require #?@(:jolt [] :clj [[clj-cbor.core :as cbor]])
+  (:require #?@(:jolt [] :clj [[clj-cbor.core :as cbor]
+                                               [clj-cbor.tags.clojure :as cbor-tags]])
             [boring.core :as boring]
             [clojure.string :as str]
             #?(:jolt [konserve.impl.jolt-fressian :as jf] :clj [clojure.data.fressian :as fress] :cljs [fress.api :as fress])
             [konserve.protocols :refer [PStoreSerializer]]
+            [konserve.secret :as secret]
+            [konserve.secret.cbor :as secret-cbor]
+            #?@(:cljs [[konserve.secret :refer [Secret SecretRef]]
+                       [fress.reader :as fr]
+                       [fress.writer :as fw]])
             #?@(:jolt [] :default [[incognito.fressian :refer [incognito-read-handlers incognito-write-handlers]]])
-            [incognito.edn :refer [read-string-safe]]))
+            [incognito.edn :refer [read-string-safe]])
+  #?(:clj (:import [konserve.secret Secret SecretRef]))
+  #?(:jolt nil :clj (:import [org.fressian.handlers ReadHandler WriteHandler])))
 
 #?(:jolt nil :clj
    (defrecord CBORSerializer [codec]
@@ -23,10 +31,52 @@
    (defn cbor-serializer
      ([] (cbor-serializer {} {}))
      ([read-handlers write-handlers]
-      (let [codec (cbor/cbor-codec
-                   :write-handlers (merge cbor/default-write-handlers write-handlers)
-                   :read-handlers (merge cbor/default-read-handlers read-handlers))]
+      (let [tag cbor-tags/generic-object-tag
+            read-tag (get read-handlers tag cbor-tags/parse-tagged-literal)
+            read-secret-tag (fn [[tag-name value :as content]]
+                              (case tag-name
+                                "konserve/secret" (secret/ref value)
+                                "konserve.secret/Secret" (secret/refuse-serialization nil)
+                                (read-tag content)))
+            write-ref (fn [x]
+                        (cbor-tags/format-tagged-literal
+                         (tagged-literal 'konserve/secret (secret/ref-data x))))
+            codec (cbor/cbor-codec
+                   :write-handlers (merge cbor/default-write-handlers write-handlers
+                                          {Secret secret/refuse-serialization SecretRef write-ref})
+                   :read-handlers (merge cbor/default-read-handlers read-handlers
+                                         {tag read-secret-tag}))]
         (map->CBORSerializer {:codec codec})))))
+
+#?(:jolt nil
+   :clj
+   (do
+     (def ^:private secret-fressian-writers
+       {Secret {"konserve.secret/Secret"
+                (reify WriteHandler
+                  (write [_ _ x] (secret/refuse-serialization x)))}
+        SecretRef {"konserve/secret"
+                   (reify WriteHandler
+                     (write [_ writer x]
+                       (let [descriptor (secret/ref-data x)]
+                         (.writeTag writer "konserve/secret" 1)
+                         (.writeObject writer descriptor))))}})
+     (def ^:private secret-fressian-readers
+       {"konserve/secret" (reify ReadHandler
+                            (read [_ reader _ _] (secret/ref (.readObject reader))))
+        "konserve.secret/Secret" (reify ReadHandler
+                                   (read [_ _ _ _] (secret/refuse-serialization nil)))}))
+   :cljs
+   (do
+     (def ^:private secret-fressian-writers
+       {Secret (fn [_ x] (secret/refuse-serialization x))
+        SecretRef (fn [writer x]
+                    (let [descriptor (secret/ref-data x)]
+                      (fw/writeTag writer "konserve/secret" 1)
+                      (fw/writeObject writer descriptor)))})
+     (def ^:private secret-fressian-readers
+       {"konserve/secret" (fn [reader _ _] (secret/ref (fr/readObject reader)))
+        "konserve.secret/Secret" (fn [& _] (secret/refuse-serialization nil))})))
 
 (defrecord FressianSerializer [custom-read-handlers custom-write-handlers]
   #?@(:cljs (INamed ;clojure.lang.Named
@@ -36,10 +86,12 @@
   (-deserialize [_ read-handlers bytes]
     #?(:jolt (jf/read-value bytes read-handlers custom-read-handlers)
        :default
-       (let [handlers #?(:cljs (merge custom-read-handlers (incognito-read-handlers read-handlers))
+       (let [handlers #?(:cljs (merge custom-read-handlers (incognito-read-handlers read-handlers)
+                                      secret-fressian-readers)
                          :clj (-> (merge fress/clojure-read-handlers
                                          custom-read-handlers
-                                         (incognito-read-handlers read-handlers))
+                                         (incognito-read-handlers read-handlers)
+                                         secret-fressian-readers)
                                   fress/associative-lookup))]
          (fress/read bytes :handlers handlers))))
   (-serialize [_ #?(:clj bytes :cljs _) write-handlers val]
@@ -48,13 +100,15 @@
        (let [handlers #?(:clj (-> (merge
                                    fress/clojure-write-handlers
                                    custom-write-handlers
-                                   (incognito-write-handlers write-handlers))
+                                   (incognito-write-handlers write-handlers)
+                                   secret-fressian-writers)
                                   fress/associative-lookup
                                   fress/inheritance-lookup)
                          ;; CLJS fress expects flat {Type fn} format.
                          ;; Custom handlers must provide this format directly.
                          :cljs (merge custom-write-handlers
-                                      (incognito-write-handlers write-handlers)))]
+                                      (incognito-write-handlers write-handlers)
+                                   secret-fressian-writers))]
          #?(:clj (let [writer (fress/create-writer bytes :handlers handlers)]
                    (fress/write-object writer val))
             :cljs (fress/write val :handlers handlers))))))
@@ -301,7 +355,7 @@
   doc/EXTENDING.md). Records need no registration to be WRITTEN."
   ([] (boring-serializer (boring/tag-registry) {}))
   ([registry] (boring-serializer registry {}))
-  ([registry opts] (map->BoringSerializer {:registry registry :encode-opts opts
+  ([registry opts] (map->BoringSerializer {:registry (secret-cbor/install registry) :encode-opts opts
                                            :cache (registry-cache)})))
 
 (defrecord StringSerializer []
@@ -310,8 +364,12 @@
              (-namespace [_] "konserve.serializers")))
   PStoreSerializer
   (-deserialize [_ read-handlers s]
-    (read-string-safe @read-handlers s))
+    (read-string-safe (assoc @read-handlers 'konserve/secret secret/ref) s))
   (-serialize [_ #?(:clj output-stream :cljs _) _ val]
+    (doseq [x (tree-seq coll? seq val)]
+      (cond
+        (secret/secret? x) (secret/refuse-serialization x)
+        (secret/ref? x) (secret/ref-data x)))
     #?(:cljs (pr-str val)
        :clj (binding [clojure.core/*out* output-stream]
               (pr val)))))

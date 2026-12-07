@@ -4,6 +4,7 @@
             [geheimnis.aes :refer [decrypt encrypt]]
             [hasch.core :refer [edn-hash uuid]]
             [konserve.protocols :refer [PEncryptor]]
+            [konserve.secret :as secret]
             [konserve.utils :refer [invert-map]]
             [org.replikativ.geheimnis.aead :as aead]
             [org.replikativ.geheimnis.codec :as codec]
@@ -110,7 +111,7 @@
     (throw (ex-info "AES-GCM key not provided."
                     {:type ::key-missing
                      :config (dissoc config :key)})))
-  (->AESGCMEncryptor (coerce-gcm-key key)))
+  (->AESGCMEncryptor (coerce-gcm-key (secret/reveal key))))
 
 ;; Legacy unauthenticated AES-CBC. Its byte layout remains unchanged so existing
 ;; stores stay readable. Do not select it for new stores.
@@ -154,8 +155,8 @@
 
 (defrecord AESEncryptor [key]
   PEncryptor
-  (-encrypt [_ plaintext _aad env] (legacy-encrypt key plaintext env))
-  (-decrypt [_ ciphertext _aad env] (legacy-decrypt key ciphertext env)))
+  (-encrypt [_ plaintext _aad env] (legacy-encrypt (secret/reveal key) plaintext env))
+  (-decrypt [_ ciphertext _aad env] (legacy-decrypt (secret/reveal key) ciphertext env)))
 
 (defn aes-encryptor [{:keys [key] :as config}]
   (if (nil? key)

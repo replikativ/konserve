@@ -32,12 +32,46 @@
      (store/connect-store {:backend :s3 :bucket \"my-bucket\" :region \"us-east-1\"})"
   (:require [konserve.memory]
             [konserve.protocols :as p]
+            [konserve.secret :as secret]
+            [clojure.walk :as walk]
+            [replikativ.logging :as log #?@(:cljs [:include-macros true])]
             [konserve.tiered :as tiered]
             [konserve.utils :refer [#?(:clj async+sync) *default-sync-translation*]
              #?@(:cljs [:refer-macros [async+sync]])]
             #?(:clj [konserve.filestore])
             [clojure.core.async :refer [go <!] :include-macros true]
             [superv.async :refer [go-try- <?-] :include-macros true]))
+
+(def ^:private warned-credential-keys (atom #{}))
+
+(defn- wrap-credential [k value]
+  (if (string? value)
+    (do
+      (let [[before _] (swap-vals! warned-credential-keys conj k)]
+        (when-not (contains? before k)
+          (log/warn :konserve/deprecated-plain-credential
+                    {:key k :message "Use konserve.secret/secret or konserve.secret/ref for credentials."})))
+      (secret/secret value))
+    value))
+
+(defn wrap-credentials
+  "Wrap legacy credential strings in a store config without resolving refs.
+   Warns once per key per process. Handles nested store and encoding configs."
+  [config]
+  (walk/postwalk
+   (fn [value]
+     (if (map? value)
+       (let [wrapped (reduce-kv (fn [m k v]
+                                  (if (or (contains? p/credential-keys k)
+                                          (and (= k :uri) (secret/uri-userinfo? v)))
+                                    (assoc m k (wrap-credential k v))
+                                    m))
+                                value value)]
+         (cond-> wrapped
+           (get-in wrapped [:encryptor :key])
+           (update-in [:encryptor :key] #(wrap-credential :encryptor/key %))))
+       value))
+   config))
 
 ;; =============================================================================
 ;; Validation
@@ -190,6 +224,24 @@
 ;; Public Functions with Variable Arity (defaults to async)
 ;; =============================================================================
 
+(defmulti -secret-aware?
+  "Whether this backend accepts Secret and SecretRef values in its config.
+   Secret-aware backends reveal credentials only where they build clients."
+  identity)
+
+(defmethod -secret-aware? :default [_] false)
+(defmethod -secret-aware? :tiered [_] true)
+(defmethod -secret-aware? :memory [_] true)
+#?(:clj (defmethod -secret-aware? :file [_] true))
+
+(defn- dispatch-config [operation config]
+  (validate-store-config config)
+  (let [backend (:backend config)]
+    (if (or (-secret-aware? backend)
+            (identical? (get-method operation backend) (get-method operation :default)))
+      config
+      (walk/postwalk secret/reveal config))))
+
 (defn connect-store
   "Connect to a konserve store based on :backend key in config.
 
@@ -207,11 +259,12 @@
   ([config]
    (connect-store config {:sync? false}))
   ([config opts]
-   (let [opts (or opts {:sync? false})]
+   (let [opts (or opts {:sync? false})
+         config (wrap-credentials config)]
      ;; Every backend dispatches through here with the full config, so this is
      ;; the one place that can hand the store its own identity — including
      ;; backends like LMDB that bypass DefaultStore entirely.
-     (with-store-config (-connect-store config opts) config opts))))
+     (with-store-config (-connect-store (dispatch-config -connect-store config) opts) config opts))))
 
 (defn create-store
   "Create a new store.
@@ -228,8 +281,9 @@
   ([config]
    (create-store config {:sync? false}))
   ([config opts]
-   (let [opts (or opts {:sync? false})]
-     (with-store-config (-create-store config opts) config opts))))
+   (let [opts (or opts {:sync? false})
+         config (wrap-credentials config)]
+     (with-store-config (-create-store (dispatch-config -create-store config) opts) config opts))))
 
 (defn store-exists?
   "Check if a store exists at the given configuration.
@@ -243,7 +297,8 @@
   ([config]
    (store-exists? config {:sync? false}))
   ([config opts]
-   (-store-exists? config (or opts {:sync? false}))))
+   (-store-exists? (dispatch-config -store-exists? (wrap-credentials config))
+                   (or opts {:sync? false}))))
 
 (defn delete-store
   "Delete/clean up an existing store (removes underlying storage).
@@ -257,7 +312,8 @@
   ([config]
    (delete-store config {:sync? false}))
   ([config opts]
-   (-delete-store config (or opts {:sync? false}))))
+   (-delete-store (dispatch-config -delete-store (wrap-credentials config))
+                  (or opts {:sync? false}))))
 
 (defn release-store
   "Release connections and resources held by a store.
@@ -272,7 +328,8 @@
   ([config store]
    (release-store config store {:sync? false}))
   ([config store opts]
-   (-release-store config store (or opts {:sync? false}))))
+   (-release-store (dispatch-config -release-store (wrap-credentials config))
+                   store (or opts {:sync? false}))))
 
 ;; =============================================================================
 ;; Built-in Backend Implementations
