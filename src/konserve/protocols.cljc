@@ -271,7 +271,7 @@
   #{:access-key :secret-access-key :aws-secret-access-key
     :secret :secret-key :private-key
     :password :passphrase
-    :token :session-token :credentials
+    :token :session-token :credentials :credential
     :api-key
     :jdbcUrl :jdbc-url :connection-uri
     ;; Azure Blob Storage: the connection string carries the account key;
