@@ -83,10 +83,12 @@
 
 ;; A deftype, not a record: records are maps, and printers, incognito and
 ;; serializers walk their fields. The raw master key must not be one of those.
-(deftype AESGCMEncryptor [key]
+;; The key sits in a closure rather than a field: in ClojureScript a field is
+;; an enumerable property, which JSON.stringify and Node's inspect would show.
+(deftype AESGCMEncryptor [key-fn]
   PEncryptor
-  (-encrypt [_ plaintext aad env] (gcm-encrypt key plaintext aad env))
-  (-decrypt [_ ciphertext aad env] (gcm-decrypt key ciphertext aad env)))
+  (-encrypt [_ plaintext aad env] (gcm-encrypt (key-fn) plaintext aad env))
+  (-decrypt [_ ciphertext aad env] (gcm-decrypt (key-fn) ciphertext aad env)))
 
 (defn generate-key
   "Generate a fresh 256-bit AES-GCM master key as hexadecimal."
@@ -113,7 +115,8 @@
     (throw (ex-info "AES-GCM key not provided."
                     {:type ::key-missing
                      :config (dissoc config :key)})))
-  (->AESGCMEncryptor (coerce-gcm-key (secret/reveal key))))
+  (let [key-bytes (coerce-gcm-key (secret/reveal key))]
+    (->AESGCMEncryptor (fn [] key-bytes))))
 
 ;; Legacy unauthenticated AES-CBC. Its byte layout remains unchanged so existing
 ;; stores stay readable. Do not select it for new stores.

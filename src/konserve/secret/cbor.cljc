@@ -32,14 +32,21 @@
     (throw (ex-info "Secret transport requires an authenticated, encrypted create, delete or connect request."
                     {:type ::transport-refused}))))
 
+(defn- byte-payload? [payload]
+  (and (vector? payload)
+       (= 1 (count payload))
+       #?(:clj (bytes? (first payload))
+          :cljs (instance? js/Uint8Array (first payload)))))
+
 (defn- transport-registry []
   ;; Literals travel as UTF-8 bytes, so a decoder without this registry yields
-  ;; a byte array rather than a readable, re-encodable string.
+  ;; a byte array rather than a readable string. Such a decoder can still keep
+  ;; and re-encode the bytes: frames belong in the request transport only.
   (-> (install (boring/tag-registry))
       (boring/register-tag 27 Secret (fn [x] [literal-name [(codec/str->bytes (secret/reveal x))]]) nil)
       (boring/register-record literal-name
                               (fn [payload]
-                                (if (and (vector? payload) (= 1 (count payload)))
+                                (if (byte-payload? payload)
                                   (secret/secret (codec/bytes->str (first payload)))
                                   (throw (ex-info "Invalid Secret transport value." {:type ::invalid-payload})))))))
 

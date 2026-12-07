@@ -1,6 +1,6 @@
 (ns memory-test
   (:require [clojure.core.async :as async]
-            [clojure.test :refer [deftest is run-tests]]
+            [clojure.test :refer [deftest is run-tests testing]]
             [konserve.core :as k]
             [konserve.secret :as secret]
             [konserve.secret.cbor :as transport]
@@ -51,7 +51,14 @@
     (is (= (hash literal) (hash (secret/secret "other"))))
     (is (= "#<Secret redacted>" (str literal) (pr-str literal)))
     (is (= literal (read-string "#konserve/secret \"jolt-password\"")))
-    (is (= config (transport/decode-request (transport/encode-request config channel) channel)))))
+    (testing "a decoded reference keeps its descriptor but is untrusted"
+      (let [decoded (transport/decode-request (transport/encode-request config channel) channel)]
+        (is (= literal (:password decoded)))
+        (is (= (secret/data-ref {:file "/credentials/test"}) (:reference decoded)))
+        (is (not (secret/trusted-ref? (:reference decoded))))
+        (is (= ::secret/ref-not-approved
+               (try (secret/reveal (:reference decoded))
+                    (catch Exception e (:type (ex-data e))))))))))
 
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'memory-test)]

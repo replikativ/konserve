@@ -154,7 +154,28 @@
          (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file (str dir)})))))
          (spit f (apply str (repeat (inc secret/max-file-bytes) "x")))
          (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file (str f)})))))
-         (finally (.delete f))))))
+         (finally (.delete f)))))
+  #?(:cljs
+     (when (exists? js/require)
+       (let [fs (js/require "fs")
+             os (js/require "os")
+             path (js/require "path")
+             dir (.mkdtempSync fs (.join path (.tmpdir os) "konserve-credential-"))
+             f (.join path dir "credential.txt")]
+         (try
+           (.writeFileSync fs f "file-credential")
+           (is (= "file-credential" (secret/reveal (secret/ref {:file f}))))
+           (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file dir})))))
+           (.writeFileSync fs f (apply str (repeat (inc secret/max-file-bytes) "x")))
+           (is (= ::secret/resolution-failed (error-type #(secret/reveal (secret/ref {:file f})))))
+           (testing "a file whose reported size understates its content is still bounded"
+             (when (.existsSync fs "/proc/self/maps")
+               (is (zero? (.-size (.statSync fs "/proc/self/maps"))))
+               (let [r (try {:value (secret/reveal (secret/ref {:file "/proc/self/maps"}))}
+                            (catch :default e {:type (:type (ex-data e))}))]
+                 (is (or (= ::secret/resolution-failed (:type r))
+                         (<= (count (:value r)) secret/max-file-bytes))))))
+           (finally (.rmSync fs dir #js {:recursive true})))))))
 
 (deftest edn-check-covers-metadata-and-exception-data
   (let [s (secret/secret "edn-pw")]
@@ -164,6 +185,14 @@
            (error-type #(secret/check-edn-data! {:error (ex-info "boom" {:password s})}))))
     (is (= ::secret/serialization-refused
            (error-type #(secret/check-edn-data! (ex-info "outer" {} (ex-info "inner" {:p s}))))))
+    (is (= ::secret/serialization-refused
+           (error-type #(secret/check-edn-data! (tagged-literal 'x {:password s})))))
+    #?(:clj
+       (is (= ::secret/serialization-refused
+              (error-type #(secret/check-edn-data! {:m (java.util.HashMap. {:password s})})))))
+    #?(:clj
+       (is (= ::secret/serialization-refused
+              (error-type #(secret/check-edn-data! (java.util.ArrayList. [s]))))))
     (is (nil? (secret/check-edn-data! (with-meta [1] {:ok true}))))))
 
 (deftest raw-aes-gcm-keys-and-azure-connection-strings-are-wrapped
@@ -176,10 +205,14 @@
     (is (= hex (secret/reveal (get-in wrapped [:config :encryptor :key]))))
     (is (secret/secret? (:connection-string wrapped)))
     (is (not (str/includes? (pr-str wrapped) "azure-test-key")))
-    #?(:clj
-       (let [enc (konserve.encryptor/aes-gcm-encryptor {:key hex})]
-         (is (not (map? enc)))
-         (is (not (str/includes? (pr-str enc) hex)))))))
+    (let [enc (konserve.encryptor/aes-gcm-encryptor {:key hex})]
+      (is (not (map? enc)))
+      (is (not (str/includes? (pr-str enc) hex)))
+      #?(:cljs
+         (testing "JavaScript diagnostics do not see the key bytes"
+           (is (not (str/includes? (js/JSON.stringify enc) "170")))
+           (when (exists? js/require)
+             (is (not (str/includes? (.inspect (js/require "util") enc #js {:depth 10}) "170")))))))))
 
 (deftest backend-boundary-resolves-credentials-and-preserves-safe-config
   (let [resolutions (atom 0)

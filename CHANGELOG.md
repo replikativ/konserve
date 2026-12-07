@@ -7,15 +7,21 @@ All notable, user-visible changes to konserve are documented here.
 ### Added
 - **Redacting store credentials.** Use `konserve.secret/secret` for literal
   credentials and `konserve.secret/ref` for credentials obtained on demand
-  (`{:env ...}`, a bounded local `{:file ...}`, or a function). Store
-  operations still accept plain strings under known credential keys
-  (now including Azure's `:connection-string`) and log a one-time warning per
-  key. Konserve's own serializers reject literals and write references by
-  descriptor; a reference read back from data is untrusted, and `reveal`
-  refuses it until the deployment replaces it with one it approves. The CBOR
-  transport carries literals only in create, delete and connect request frames bound to
-  their operation, for a caller that has verified an authenticated, encrypted
-  channel. Encryption keys stay wrapped until konserve's encryptor uses them.
+  (`{:env ...}`, a local `{:file ...}`, or a function). A `{:file ...}`
+  reference reads a regular file of at most 64 KiB on the JVM and Node; Jolt
+  reads it with `slurp`, without those checks. Store operations still accept
+  plain strings under known credential keys (now including Azure's
+  `:connection-string`, `:account-key`, `:sas-token` and `:client-secret`) and
+  log a one-time warning per key. Konserve's own serializers reject literals
+  and function-backed references, and write descriptor-backed references as
+  their descriptor; the EDN serializer also checks metadata, exception data,
+  tagged literals and Java collections it would print. A reference read back
+  from data is untrusted, and `reveal` refuses it until the deployment
+  replaces it with one it approves. The CBOR transport carries literals only
+  in create, delete and connect request frames bound to their operation, for
+  a caller that has verified an authenticated, encrypted channel. Encryption
+  keys stay wrapped until konserve's encryptor uses them, and the AES-GCM
+  encryptor keeps its key out of printable and enumerable fields.
 - **Limit: backends that have not adopted the type still see plain strings.**
   For them, konserve reveals credentials just before dispatch. Their own
   diagnostics then still expose those values as before: the Redis URI in

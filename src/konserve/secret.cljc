@@ -184,22 +184,36 @@
                  (recur))))
            (String. (.toByteArray out) "UTF-8"))))))
 
+#?(:cljs
+   (defn- read-local-file [path]
+     (let [fs (js/require "fs")
+           fd (.openSync fs path "r")]
+       (try
+         (when-not (.isFile (.fstatSync fs fd))
+           (throw (ex-info "Not a regular file." {})))
+         ;; Count what is read rather than trust the reported size: a growing
+         ;; file or a /proc entry reports less than it yields.
+         (let [buf (.alloc js/Buffer (inc max-file-bytes))]
+           (loop [n 0]
+             (let [r (.readSync fs fd buf n (- (.-length buf) n) nil)]
+               (cond
+                 (zero? r) (.toString buf "utf8" 0 n)
+                 (> (+ n r) max-file-bytes) (throw (ex-info "Credential file too large." {}))
+                 :else (recur (+ n r))))))
+         (finally (.closeSync fs fd))))))
+
 (defn- read-file
   "Read a credential file from the local file system only: never a URL, a device
-   or a file larger than `max-file-bytes`."
+   or more than `max-file-bytes`. On the JVM and Node; Jolt reads with `slurp`,
+   without the regular-file check or the bound. Symbolic links are followed, so
+   a deployment that approves a path approves what it points to."
   [path]
   (when-not (local-path? path)
     (throw (ex-info "A {:file ...} reference must name a local path." {})))
   #?(:jolt (slurp path)
      :clj (read-local-file path)
      :cljs (when (exists? js/require)
-             (let [fs (js/require "fs")
-                   stat (.statSync fs path)]
-               (when-not (.isFile stat)
-                 (throw (ex-info "Not a regular file." {})))
-               (when (> (.-size stat) max-file-bytes)
-                 (throw (ex-info "Credential file too large." {})))
-               (.readFileSync fs path "utf8")))))
+             (read-local-file path))))
 
 (defn reveal
   "Read a literal Secret or resolve a SecretRef on demand. Pass other values through.
@@ -245,18 +259,33 @@
   (or (descriptor x) (refuse-serialization x)))
 
 (defn- printed-children
-  "What the printer may write for x besides x itself: collection elements,
-   metadata (with *print-meta*), and exception data."
+  "What the printer may write for x besides x itself: collection elements
+   (Java maps and collections on the JVM), a tagged literal's form, metadata
+   (with *print-meta*), and exception data."
   [x]
-  (concat (when (coll? x) (seq x))
+  (concat (cond
+            (coll? x) (seq x)
+            (tagged-literal? x) [(:form x)]
+            #?@(:jolt []
+                :clj [(instance? java.util.Map x)
+                      (mapcat (fn [^java.util.Map$Entry e] [(.getKey e) (.getValue e)])
+                              (.entrySet ^java.util.Map x))
+                      (instance? java.util.Collection x) (seq x)]))
           (when-let [m (meta x)] [m])
           (when-let [d (ex-data x)] [d])
           (when-let [c (ex-cause x)] [c])))
 
+(defn- printed-branch? [x]
+  (or (coll? x) (tagged-literal? x)
+      #?(:jolt false
+         :clj (or (instance? java.util.Map x) (instance? java.util.Collection x))
+         :cljs false)
+      (meta x) (ex-data x) (ex-cause x)))
+
 (defn check-edn-data!
   "Reject values that can print only in diagnostic form before writing EDN data."
   [value]
-  (doseq [x (tree-seq #(or (coll? %) (meta %) (ex-data %) (ex-cause %)) printed-children value)]
+  (doseq [x (tree-seq printed-branch? printed-children value)]
     (cond
       (secret? x) (refuse-serialization x)
       (ref? x) (ref-data x))))

@@ -274,8 +274,10 @@
     :token :session-token :credentials
     :api-key
     :jdbcUrl :jdbc-url :connection-uri
-    ;; Azure Blob Storage: carries the account key.
-    :connection-string})
+    ;; Azure Blob Storage: the connection string carries the account key;
+    ;; an account key, SAS token or service principal secret can also stand
+    ;; alone.
+    :connection-string :account-key :sas-token :client-secret})
 
 (defn strip-credentials
   "`config` with every credential key removed, AT EVERY DEPTH.
