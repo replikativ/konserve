@@ -4,7 +4,53 @@ All notable, user-visible changes to konserve are documented here.
 
 ## Unreleased
 
+### Added
+- **Redacting store credentials.** Use `konserve.secret/secret` for literal
+  credentials and `konserve.secret/ref` for credentials obtained on demand
+  (`{:env ...}`, a local `{:file ...}`, or a function). A `{:file ...}`
+  reference accepts a regular file of up to 64 KiB, following symlinks. Node
+  checks the type on the opened descriptor; the JVM checks the path and then
+  opens it, so a path replaced in between is not caught. Jolt reads it with
+  `slurp`, without either check. Store operations still accept
+  plain strings under known credential keys (now including Azure's
+  `:connection-string`, `:account-key`, `:sas-token` and `:client-secret`,
+  and `:credential`) and
+  log a one-time warning per key. Konserve's own serializers reject literals
+  and function-backed references, and write descriptor-backed references as
+  their descriptor; the EDN serializer also checks what the printer reaches
+  through metadata, exception data and tagged literals; on the JVM also
+  reader conditionals and Java collections, and in ClojureScript arrays and
+  objects, inherited properties included (Jolt: the portable parts only).
+  The check never dereferences (the printer still does), so a secret inside
+  an atom, volatile, delay, future or promise is not caught: it is written
+  redacted and cannot be read back. The check has no cycle guard and
+  ignores `*print-length*`. A
+  reference that konserve's own codecs (EDN, Fressian, CBOR and the
+  transport) read back is untrusted, and `reveal` refuses it until the
+  deployment replaces it with one it approves. The `#konserve/secret` reader
+  makes trusted references, so it is for the deployment's own configuration:
+  ClojureScript no longer registers it globally, so pass it to
+  `edn/read-string` in `:readers`. The CBOR transport carries literals only
+  in create, delete, connect and transact request frames bound to their operation. The
+  channel facts it checks (authenticated, encrypted) are supplied by the
+  caller, which must have verified them on the connection. Encryption
+  keys stay wrapped until konserve's encryptor uses them, and the AES-GCM
+  encryptor keeps its key out of printable and enumerable fields.
+- **Limit: a legacy AES key that is not a string stays as it is**, since
+  wrapping it would change the key the legacy encryptor derives.
+- **Limit: backends that have not adopted the type still see plain strings.**
+  For them, konserve reveals credentials just before dispatch. Their own
+  diagnostics then still expose those values as before: the Redis URI in
+  exception messages, S3 and DynamoDB configs in exception data, and the JDBC
+  spec in its printable record and pool id. Adopting `konserve.secret` in
+  each backend must also fix its diagnostics and credential-derived cache
+  keys.
+
 ### Changed
+- **`AESGCMEncryptor` is a type, not a record.** It keeps its key out of
+  printable and enumerable fields, so `map->AESGCMEncryptor` is gone and
+  `->AESGCMEncryptor` takes a key function. Build encryptors with
+  `aes-gcm-encryptor`.
 - **A lean JVM classpath.** The ClojureScript compiler and Closure (~25 MB)
   no longer reach JVM consumers: hasch, superv.async, geheimnis and incognito
   dropped it from their runtime dependencies, and it is excluded from the

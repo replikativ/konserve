@@ -2,6 +2,7 @@
 .vscode/
 /resources/*
 !/resources/META-INF/
+!/resources/data_readers.cljc
 /target
 /probe-results/
 /classes

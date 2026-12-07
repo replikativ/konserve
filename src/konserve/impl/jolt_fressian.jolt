@@ -1,5 +1,7 @@
 (ns konserve.impl.jolt-fressian
-  (:require [fress.api :as f] [fress.reader :as r] [fress.writer :as w]))
+  (:require [fress.api :as f] [fress.reader :as r] [fress.writer :as w]
+            [konserve.secret :as secret])
+  (:import [konserve.secret Secret SecretRef]))
 
 (defn- write-vector [writer v]
   (w/writeTag writer "pvec" 2)
@@ -15,8 +17,15 @@
 
 (defn read-value [in handlers custom]
   (require-empty handlers)
-  (f/read (.readAllBytes in) :handlers (merge {"pvec" read-vector} custom)))
+  (f/read (.readAllBytes in) :handlers (merge {"pvec" read-vector} custom
+                  {"konserve/secret" (fn [reader _ _] (secret/data-ref (r/readObject reader)))
+                   "konserve.secret/Secret" (fn [& _] (secret/refuse-serialization nil))})))
 
 (defn write-value [out handlers custom value]
   (require-empty handlers)
-  (.write out (f/write value :handlers (merge {(type []) write-vector} custom))))
+  (.write out (f/write value :handlers (merge {(type []) write-vector} custom
+                         {Secret (fn [_ x] (secret/refuse-serialization x))
+                          SecretRef (fn [writer x]
+                                      (let [descriptor (secret/ref-data x)]
+                                        (w/writeTag writer "konserve/secret" 1)
+                                        (w/writeObject writer descriptor)))}))))

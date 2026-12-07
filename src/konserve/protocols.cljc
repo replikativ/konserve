@@ -1,5 +1,6 @@
 (ns konserve.protocols
-  (:require [clojure.walk])
+  (:require [clojure.walk]
+            [konserve.secret :as secret])
   #?(:cljs (:refer-clojure :exclude [-dissoc])))
 
 (defprotocol PEDNKeyValueStore
@@ -270,9 +271,13 @@
   #{:access-key :secret-access-key :aws-secret-access-key
     :secret :secret-key :private-key
     :password :passphrase
-    :token :session-token :credentials
+    :token :session-token :credentials :credential
     :api-key
-    :jdbcUrl :jdbc-url :connection-uri})
+    :jdbcUrl :jdbc-url :connection-uri
+    ;; Azure Blob Storage: the connection string carries the account key;
+    ;; an account key, SAS token or service principal secret can also stand
+    ;; alone.
+    :connection-string :account-key :sas-token :client-secret})
 
 (defn strip-credentials
   "`config` with every credential key removed, AT EVERY DEPTH.
@@ -293,7 +298,8 @@
    (fn [x]
      (if (map? x)
        (cond-> (apply dissoc x credential-keys)
-         (map? (:encryptor x)) (update :encryptor dissoc :key))
+         (map? (:encryptor x)) (update :encryptor dissoc :key)
+         (or (secret/credential? (:uri x)) (secret/uri-userinfo? (:uri x))) (dissoc :uri))
        x))
    config))
 
