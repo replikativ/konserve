@@ -81,7 +81,7 @@
    (do
      (defmethod print-method #?(:jolt "konserve.secret.Secret" :clj Secret)
        [_ ^java.io.Writer w]
-       (.write w redacted))
+       (.write w ^String redacted))
      (defmethod print-dup #?(:jolt "konserve.secret.Secret" :clj Secret)
        [s w]
        (print-method s w))
