@@ -2,9 +2,18 @@
 
 All notable, user-visible changes to konserve are documented here.
 
-## Unreleased
+## 0.9
+
+### Added
+- Wrap store credentials with `konserve.secret/secret` or resolve them on
+  demand with `konserve.secret/ref`. Plain strings under known credential
+  keys still work and now trigger a warning once per key. See
+  [Credential handling](doc/credentials.md).
 
 ### Changed
+- `AESGCMEncryptor` is now a type. The map constructor is gone and the
+  positional constructor takes a key function. Use
+  `konserve.encryptor/aes-gcm-encryptor` to construct one directly.
 - **A lean JVM classpath.** The ClojureScript compiler and Closure (~25 MB)
   no longer reach JVM consumers: hasch, superv.async, geheimnis and incognito
   dropped it from their runtime dependencies, and it is excluded from the
