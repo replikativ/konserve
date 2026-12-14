@@ -205,6 +205,41 @@
    out to us and we will try to fix extend them accordingly if possible. Having
    more backing store implementations is very much in our interest.
 
+** Store credentials
+
+   The public store operations wrap strings under known credential keys.
+   By default, Konserve resolves credentials before calling a legacy
+   backend for create, connect, existence checks and delete. Release
+   unwraps literals only. Encryption settings stay wrapped for Konserve's
+   encryptor. See [[file:credentials.md][Credential handling]] for the caller's API.
+
+   To accept wrapped credentials directly, implement the following
+   multimethod for your backend keyword once all its operations support
+   both =Secret= and =SecretRef= values.
+
+   #+BEGIN_SRC clojure
+     (require '[konserve.store :as store]
+              '[konserve.secret :as secret])
+
+     (defmethod store/-secret-aware? :example [_] true)
+   #+END_SRC
+
+   - Keep credentials wrapped until the driver needs a string. Use
+     =(secret/reveal (:password config))= at that point. Release resources
+     using the handle acquired at connect time, even if the credential
+     provider is no longer available.
+   - If your backend exposes a direct constructor, call
+     =store/wrap-credentials= there too. Add shared credential keys to
+     =konserve.protocols/credential-keys= and handle driver-specific options
+     in the backend.
+   - Keep resolved values out of printable records, pool identifiers,
+     logs and exception data. Check driver errors as well. Use
+     =konserve.protocols/strip-credentials= for the standard fields and
+     omit any additional sensitive driver options from diagnostics.
+   - Test literal and deferred credentials, including a failed connection
+     and release. Check that printing the store and its errors does not
+     reproduce the test credential.
+
 ** Error handling
    :PROPERTIES:
    :CUSTOM_ID: h:4da56b25-ed3b-432c-aff5-2a0b6143f4ac

@@ -525,6 +525,30 @@ too crowded.
 The function =konserve.gc/sweep!= allows you to provide a cut-off date to evict old keys
 and a whitelist for keys that should be kept.
 
+*** Store credentials
+
+Use =konserve.secret/ref= to keep credentials out of your configuration
+files. For example, an S3 store can read its credentials from the environment
+when the backend needs them.
+
+#+BEGIN_SRC clojure
+  (require '[konserve.secret :as secret])
+
+  (def store-config
+    {:backend :s3
+     :id #uuid "550e8400-e29b-41d4-a716-446655440000"
+     :region "us-west-1"
+     :bucket "my-bucket"
+     :access-key (secret/ref {:env "AWS_ACCESS_KEY_ID"})
+     :secret (secret/ref {:env "AWS_SECRET_ACCESS_KEY"})})
+#+END_SRC
+
+To open this store, add the =konserve-s3= dependency and require
+=konserve-s3.core=. Reuse the same store ID when reconnecting.
+If you already have a credential string, wrap it with =secret/secret=
+to redact it when printing. See [[file:doc/credentials.md][Credential handling]] for file references,
+custom providers, serialization and migration.
+
 *** Compression and Encryption
 
 Compression and encryption are supported by the default store implementation
