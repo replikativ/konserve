@@ -124,6 +124,13 @@ All notable, user-visible changes to konserve are documented here.
   site.
 
 ### Fixed
+- **A function literal inside `async+sync` compiles under ClojureScript.** The
+  macro's rewrite of the synchronous branch added `:tag nil` to every form it
+  walked. On a `(fn ...)` form, ClojureScript then wraps the function in
+  `with-meta`, and in some positions (an `or` default, a function returning a
+  function) emits invalid JavaScript (`with_meta(return (function ...`), so
+  the namespace fails to load. The rewrite now translates an existing type
+  hint and adds none.
 - **A tiered write-through `multi-assoc`, `multi-dissoc` or `dissoc` is no
   longer undone by an older read-through fill.** `assoc-in` and `update-in`
   already changed the frontend under the cache lock and advanced the cache

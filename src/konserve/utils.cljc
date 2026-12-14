@@ -198,10 +198,18 @@
        (assert (some? async->sync))
        `(if ~sync?
           ~(clojure.walk/postwalk (fn [n]
-                                    (if-not (meta n)
-                                      (async->sync n n) ;; primitives have no metadata
+                                    (if-let [m (meta n)]
+                                      ;; Translate a type hint, but never ADD a
+                                      ;; `:tag` key: on a `(fn ...)` form, extra
+                                      ;; metadata makes ClojureScript wrap the
+                                      ;; function in `with-meta`, which in some
+                                      ;; positions (an `or` default, a fn that
+                                      ;; returns a fn) is emitted as invalid
+                                      ;; JavaScript.
                                       (with-meta (async->sync n n)
-                                        (update (meta n) :tag (fn [t] (async->sync t t))))))
+                                        (cond-> m
+                                          (contains? m :tag) (update :tag (fn [t] (async->sync t t)))))
+                                      (async->sync n n))) ;; primitives have no metadata
                                   async-code)
           ~async-code))))
 
