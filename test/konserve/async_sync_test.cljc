@@ -26,18 +26,23 @@
 
 #?(:clj
    (deftest no-tag-is-added
-     (let [;; The reader gives forms position metadata; build them that way.
-           f (with-meta '(fn [x] [:default x]) {:line 1 :column 1})
-           body (with-meta (list 'go-try- (list 'or nil f)) {:line 1 :column 1})
+     (let [;; The reader gives forms position metadata; build them that way,
+           ;; with distinct metadata per form so each one is checked.
+           f (with-meta '(fn [x] [:default x]) {:line 3 :column 5})
+           or-form (with-meta (list 'or nil f) {:line 2 :column 3})
+           body (with-meta (list 'go-try- or-form) {:line 1 :column 1})
            form (macroexpand-1 (list `async+sync true `*default-sync-translation* body))
            sync-branch (nth form 2)
-           metas (keep meta (tree-seq coll? seq sync-branch))]
-       (testing "forms keep their metadata"
-         (is (some #(= 1 (:line %)) metas)))
-       (testing "no form gains a :tag key"
-         (is (not-any? #(contains? % :tag) metas))))
-     (testing "an existing type hint is still translated"
-       (let [hinted (with-meta '(go-try- x) {:tag 'go-try-})
+           [_ or-form'] sync-branch
+           [_ _ f'] or-form']
+       (testing "every form keeps exactly its metadata, without a :tag"
+         (is (= {:line 1 :column 1} (meta sync-branch)))
+         (is (= {:line 2 :column 3} (meta or-form')))
+         (is (= {:line 3 :column 5} (meta f'))))
+       (testing "go-try- is translated"
+         (is (= 'try (first sync-branch)))))
+     (testing "an existing type hint is translated and other metadata kept"
+       (let [hinted (with-meta '(go-try- x) {:tag 'go-try- :line 7})
              form (macroexpand-1 (list `async+sync true `*default-sync-translation* hinted))
              sync-branch (nth form 2)]
-         (is (= 'try (:tag (meta sync-branch))))))))
+         (is (= {:tag 'try :line 7} (meta sync-branch)))))))
