@@ -19,7 +19,7 @@ All notable, user-visible changes to konserve are documented here.
   fence record the first time a conditional write reads or creates it,
   whether that write lands or is rejected; keys no conditional write has touched are stored
   exactly as before, and existing databases need no upgrade. The backend now
-  refuses `:sync-blob? false` at connect: it never persisted anything without
+  refuses `:sync-blob?` `false` or `nil` at connect: it never persisted anything without
   that flag, and a conditional write would have reported success unwritten.
   A conditional `update-in` on this backend can run `up-fn` and still be
   rejected (see `konserve.core/update-in`), so `up-fn` must be side-effect free.

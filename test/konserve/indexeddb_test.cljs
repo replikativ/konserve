@@ -620,10 +620,15 @@
                  refused (<! (idb/connect-idb-store db-name :config {:sync-blob? false}))]
              (is (= :store-configuration-error (:type (ex-data refused))) (pr-str refused))
              (is (= :sync-blob? (:config-key (ex-data refused))))
-             (let [via-create (<! (k/create-store {:backend :indexeddb :name db-name :id (random-uuid)
-                                                   :config {:sync-blob? false}}
-                                                  {:sync? false}))]
-               (is (= :store-configuration-error (:type (ex-data via-create))) (pr-str via-create)))
+             ;; nil is as falsy as false: an explicit `nil` must not slip past.
+             (let [refused-nil (<! (idb/connect-idb-store db-name :config {:sync-blob? nil}))]
+               (is (= :store-configuration-error (:type (ex-data refused-nil))) (pr-str refused-nil))
+               (is (= :sync-blob? (:config-key (ex-data refused-nil)))))
+             (doseq [flag [false nil]]
+               (let [via-create (<! (k/create-store {:backend :indexeddb :name db-name :id (random-uuid)
+                                                     :config {:sync-blob? flag}}
+                                                    {:sync? false}))]
+                 (is (= :store-configuration-error (:type (ex-data via-create))) (pr-str flag via-create))))
              (is (false? (<! (idb/db-exists? db-name))) "a refused connect creates no database")
              (testing "with the flag, a create and a replace are committed when they report success"
                (let [store (<! (idb/connect-idb-store db-name))
