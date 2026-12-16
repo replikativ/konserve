@@ -2,7 +2,7 @@
   "Default implementation of the high level protocol given a binary backing implementation as defined in the storage-layout namespace."
   (:require
    [clojure.core.async :refer [<! timeout] :as async]
-   [clojure.string :refer [ends-with?]]
+   [clojure.string :refer [ends-with? blank?]]
    [hasch.core :refer [uuid]]
    [konserve.metrics :as metrics]
    [konserve.serializers :refer [key->serializer]]
@@ -452,32 +452,63 @@
       (ends-with? store-key ".backup")
       (ends-with? store-key cas-lock-suffix)))
 
+(defn valid-revision?
+  "Is `r` a revision a conditional write can match? What konserve mints: a
+   non-blank string (see `konserve.utils/meta-update`). Anything else stored
+   under `:revision` — nil, `false`, the `absent` sentinel, a number, a blank
+   string, put there by a metadata fn before konserve reserved the field or by
+   a write below the public API — is not a token, and must never compare equal."
+  [r]
+  (and (string? r) (not (blank? r))))
+
 (defn check-revision!
   "Throw unless the stored revision is the one the caller derived its value from.
 
-   `old-meta` is nil when the key does not exist. The comparison is `=` on an
-   OPAQUE token: for this backing it is an integer counter kept in the metadata,
-   for others it can be whatever their storage gives (an S3 ETag, a row version).
-   Callers must treat it as opaque and pass back what they read.
+   `exists?` is whether the key exists, `old-meta` its metadata. The two are
+   separate questions: an existing key can carry nil metadata, or a `:revision`
+   that is not a token, and neither may be mistaken for a missing key.
 
-   A key never written since revisions were introduced has no `:revision`, so it
-   reads as nil and a caller that read nil and passes nil back still matches."
-  [key expected old-meta]
-  (when (and (some? old-meta) (not (contains? old-meta :revision)))
-    ;; Written before revisions existed. There is no token to compare, so there
-    ;; is no way to tell whether it changed — and answering "unchanged" would let
-    ;; the caller overwrite a value it never saw. Refuse; one unconditional write
-    ;; gives the key a revision and it is fenceable from then on.
-    (throw (ex-info "This value predates revisions, so a conditional write cannot be evaluated against it. Write it once unconditionally to give it a revision."
-                    {:type :konserve/revision-unavailable
-                     :key  key})))
-  (let [actual (if (nil? old-meta) absent (:revision old-meta))]
-    (when-not (= expected actual)
-      (throw (ex-info "Conditional write rejected: the stored revision is not the one this value was derived from."
-                      {:type     :konserve/revision-mismatch
-                       :key      key
-                       :expected expected
-                       :actual   actual})))))
+   - `absent` is decided by EXISTENCE alone: it matches a missing key and is
+     rejected on an existing one, whatever that key's metadata says. Deciding it
+     from the stored revision let a key whose metadata held the `absent` sentinel
+     (or none) pass a create-if-absent, and be overwritten.
+   - Any other token needs the key to exist with a valid revision (see
+     `valid-revision?`) equal to it. An existing key without one — written
+     before revisions existed, or with a malformed one — is
+     `:konserve/revision-unavailable`: there is nothing to compare, and answering
+     \"unchanged\" would let the caller overwrite a value it never saw. One
+     unconditional write mints a revision.
+
+   The comparison is `=` on an OPAQUE token. Callers must treat it as opaque and
+   pass back what they read.
+
+   The 3-arity takes existence from `old-meta`, for callers that have only the
+   metadata; it cannot tell an existing key with nil metadata from a missing one."
+  ([key expected old-meta]
+   (check-revision! key expected (some? old-meta) old-meta))
+  ([key expected exists? old-meta]
+   (let [stored (:revision old-meta)
+         mismatch (fn [actual]
+                    (ex-info "Conditional write rejected: the stored revision is not the one this value was derived from."
+                             {:type     :konserve/revision-mismatch
+                              :key      key
+                              :expected expected
+                              :actual   actual}))]
+     (cond
+       (= absent expected)
+       (when exists?
+         (throw (mismatch (if (valid-revision? stored) stored ::present))))
+
+       (not exists?)
+       (throw (mismatch absent))
+
+       (not (valid-revision? stored))
+       (throw (ex-info "This value has no usable revision, so a conditional write cannot be evaluated against it. Write it once unconditionally to give it a revision."
+                       {:type :konserve/revision-unavailable
+                        :key  key}))
+
+       (not= expected stored)
+       (throw (mismatch stored))))))
 
 (defn- release-held-lock!
   "Release the lock in `held` (an atom) once; later calls are no-ops.
@@ -538,7 +569,7 @@
   "A staged write to a key already probed absent opens only its staging blob.
    Creating the target here would expose an empty key if staging fails."
   [env target-exists? exists-under-lock? attempt]
-  (if (:expected-revision env)
+  (if (some? (:expected-revision env))
     (not exists-under-lock?)
     (and (#{:write-edn :write-binary} (:operation env))
          (not (get-in env [:config :in-place?]))
@@ -776,7 +807,7 @@
                           ;; either — a competing create can land between it and the
                           ;; lock, and trusting it would let a create-if-absent see
                           ;; ::absent and overwrite the other create.
-                          (let [exists-under-lock? (when expected-revision
+                          (let [exists-under-lock? (when (some? expected-revision)
                                                      (<?- (-blob-exists? backing store-key env)))
                                 ;; NOTHING TO READ MEANS NOTHING TO CREATE. A fenced
                                 ;; write to a key that does not exist either fails its
@@ -820,7 +851,10 @@
                               (let [lock (when (and blob (:lock-blob? config))
                                            (log/trace :konserve/acquiring-blob-lock {:key key :blob (str blob)})
                                            (<?- (get-lock blob (first key-vec) env)))
-                                    held-lock (atom lock)]
+                                    held-lock (atom lock)
+                                    ;; set when a self-fencing backing lost the key
+                                    ;; between the existence probe and the read
+                                    vanished? (atom false)]
                                 (try
                                   (let [old (cond
                                           ;; A FENCED write decides from the existence
@@ -835,13 +869,13 @@
                                           ;; vanish, and a miss would be a real fault —
                                           ;; and only the backing's own not-found signal,
                                           ;; which decoding never raises.
-                                              expected-revision
+                                              (some? expected-revision)
                                               (if exists-under-lock?
                                                 (try (<?- (read-blob blob read-handlers serializers env))
                                                      (catch #?(:clj Exception :cljs js/Error) e
                                                        (if (and (store-key-not-found? e)
                                                                 (satisfies? protocols/PSelfConditionalWrite backing))
-                                                         [nil nil]
+                                                         (do (reset! vanished? true) [nil nil])
                                                          (throw e))))
                                                 [nil nil])
                                           ;; full overwrite never needs the old value
@@ -856,8 +890,12 @@
                                               (or store-key-exists? (pos? attempt))
                                               (<?- (read-blob blob read-handlers serializers env))
                                               :else [nil nil])]
-                                    (when expected-revision
-                                      (check-revision! key expected-revision (first old)))
+                                    ;; `some?`, never truthiness: a falsy token that
+                                    ;; skipped this check would be an unconditional write.
+                                    (when (some? expected-revision)
+                                      (check-revision! key expected-revision
+                                                       (and exists-under-lock? (not @vanished?))
+                                                       (first old)))
                                     ;; RENAME MODE: hand the target back BEFORE `update-blob`
                                     ;; moves `.new` over it. Everything the target was
                                     ;; opened for is done — `old` is read, the revision

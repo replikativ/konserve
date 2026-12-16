@@ -5,7 +5,8 @@
             [clojure.core.async :refer [<!! go chan put! close! <!] :as async]
             [konserve.core :refer [bassoc bget keys] :as k]
             [konserve.protocols]
-            [konserve.compliance-test :refer [compliance-test conditional-write-compliance-test]]
+            [konserve.compliance-test :refer [compliance-test conditional-write-compliance-test
+                                              async-conditional-write-compliance-test]]
             [konserve.filestore :refer [connect-fs-store delete-store]]
             [konserve.tests.cache :as ct]
             [konserve.tests.encryptor :as et]
@@ -26,6 +27,18 @@
         _      (delete-store folder)
         store  (<!! (connect-fs-store folder))]
     (conditional-write-compliance-test store)
+    (delete-store folder)))
+
+(deftest a-store-without-a-domain-refuses-revisions
+  ;; Without its blob lock the filestore has no mechanism to compare and write
+  ;; as one step, so it claims no domain — and must then refuse revisions on
+  ;; reads as well as writes: a token nothing can honour invites fencing on it.
+  (let [folder "/tmp/konserve-fs-no-domain-test"
+        _      (delete-store folder)
+        store  (<!! (connect-fs-store folder :config {:lock-blob? false}))]
+    (is (nil? (k/conditional-write-domain store)))
+    (conditional-write-compliance-test store)
+    (<!! (async-conditional-write-compliance-test store))
     (delete-store folder)))
 
 (deftest a-rejected-fenced-write-creates-nothing-to-clean-up
