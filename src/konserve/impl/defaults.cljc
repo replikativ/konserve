@@ -452,6 +452,23 @@
       (ends-with? store-key ".backup")
       (ends-with? store-key cas-lock-suffix)))
 
+(def ^:private vanished-old
+  "What a fenced write reads when a self-fencing backing lost the key between
+   the existence probe and the read. Told apart from an ordinary `[nil nil]` by
+   identity, so `check-fenced!` can judge the key absent."
+  [nil nil])
+
+(declare check-revision!)
+
+(defn- check-fenced!
+  "The revision check of a fenced write (`expected` non-nil); nothing otherwise.
+   Outside the write's go block, which is at the JVM's method size limit."
+  [key expected exists? old]
+  (when (some? expected)
+    (check-revision! key expected
+                     (and exists? (not (identical? old vanished-old)))
+                     (first old))))
+
 (defn valid-revision?
   "Is `r` a revision a conditional write can match? What konserve mints: a
    non-blank string (see `konserve.utils/meta-update`). Anything else stored
@@ -851,10 +868,7 @@
                               (let [lock (when (and blob (:lock-blob? config))
                                            (log/trace :konserve/acquiring-blob-lock {:key key :blob (str blob)})
                                            (<?- (get-lock blob (first key-vec) env)))
-                                    held-lock (atom lock)
-                                    ;; set when a self-fencing backing lost the key
-                                    ;; between the existence probe and the read
-                                    vanished? (atom false)]
+                                    held-lock (atom lock)]
                                 (try
                                   (let [old (cond
                                           ;; A FENCED write decides from the existence
@@ -875,7 +889,7 @@
                                                      (catch #?(:clj Exception :cljs js/Error) e
                                                        (if (and (store-key-not-found? e)
                                                                 (satisfies? protocols/PSelfConditionalWrite backing))
-                                                         (do (reset! vanished? true) [nil nil])
+                                                         vanished-old
                                                          (throw e))))
                                                 [nil nil])
                                           ;; full overwrite never needs the old value
@@ -892,10 +906,7 @@
                                               :else [nil nil])]
                                     ;; `some?`, never truthiness: a falsy token that
                                     ;; skipped this check would be an unconditional write.
-                                    (when (some? expected-revision)
-                                      (check-revision! key expected-revision
-                                                       (and exists-under-lock? (not @vanished?))
-                                                       (first old)))
+                                    (check-fenced! key expected-revision exists-under-lock? old)
                                     ;; RENAME MODE: hand the target back BEFORE `update-blob`
                                     ;; moves `.new` over it. Everything the target was
                                     ;; opened for is done — `old` is read, the revision
