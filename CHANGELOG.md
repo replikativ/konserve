@@ -45,6 +45,20 @@ All notable, user-visible changes to konserve are documented here.
   probes libzstd on Jolt instead of answering without it, so a library
   choosing a compressor for new data can choose zstd there too.
 
+### Fixed
+- **`:revision` is system-managed.** A metadata fn passed to the 5-arity
+  `update-in` or `assoc-in` can no longer set the stored `:revision`: konserve
+  puts the freshly minted one back after the fn runs. A fn that carried an old
+  revision forward let a reader holding that revision fence successfully
+  against content it never saw.
+- **`:expected-revision false` is refused**, like `nil`, with
+  `:konserve/invalid-expected-revision`. It was accepted, and the memory and
+  lock-based default stores read it as "unconditional" and overwrote the key.
+- **Revision-bearing reads are refused on a store that cannot compare-and-set.**
+  `get`/`get-in` with `:with-revision? true` now throw
+  `:konserve/with-revision-unsupported` there, as `revision` already did,
+  instead of handing back a token no write on that store can honour.
+
 ### Added
 - **Ask a store which compressors it writes, and switch the one it writes new
   values with.** `konserve.core/supported-compressors` returns the compressor

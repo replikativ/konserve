@@ -535,7 +535,7 @@
   "A staged write to a key already probed absent opens only its staging blob.
    Creating the target here would expose an empty key if staging fails."
   [env target-exists? exists-under-lock? attempt]
-  (if (:expected-revision env)
+  (if (some? (:expected-revision env))
     (not exists-under-lock?)
     (and (#{:write-edn :write-binary} (:operation env))
          (not (get-in env [:config :in-place?]))
@@ -763,7 +763,7 @@
                           ;; either — a competing create can land between it and the
                           ;; lock, and trusting it would let a create-if-absent see
                           ;; ::absent and overwrite the other create.
-                          (let [exists-under-lock? (when expected-revision
+                          (let [exists-under-lock? (when (some? expected-revision)
                                                      (<?- (-blob-exists? backing store-key env)))
                                 ;; NOTHING TO READ MEANS NOTHING TO CREATE. A fenced
                                 ;; write to a key that does not exist either fails its
@@ -813,7 +813,7 @@
                                           ;; A FENCED write decides from the existence
                                           ;; probe taken UNDER the lock, not from the
                                           ;; pre-lock one.
-                                              expected-revision
+                                              (some? expected-revision)
                                               (if exists-under-lock?
                                                 (<?- (read-blob blob read-handlers serializers env))
                                                 [nil nil])
@@ -829,7 +829,9 @@
                                               (or store-key-exists? (pos? attempt))
                                               (<?- (read-blob blob read-handlers serializers env))
                                               :else [nil nil])]
-                                    (when expected-revision
+                                    ;; `some?`, never truthiness: a falsy token that
+                                    ;; skipped this check would be an unconditional write.
+                                    (when (some? expected-revision)
                                       (check-revision! key expected-revision (first old)))
                                     ;; RENAME MODE: hand the target back BEFORE `update-blob`
                                     ;; moves `.new` over it. Everything the target was
