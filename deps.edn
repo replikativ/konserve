@@ -44,7 +44,7 @@
         ;; excluded; the exclusion is written into konserve's pom, so it holds
         ;; for every consumer, and every cljs build brings its own compiler.
         ;; fress: fressian on ClojureScript (konserve's default serializer).
-        com.github.pkpkpk/fress {:mvn/version "0.4.317"
+        com.github.pkpkpk/fress {:mvn/version "0.4.325"
                                  :exclusions [org.clojure/clojurescript]}
         ;; cljs-node-io: the Node file store.
         com.github.pkpkpk/cljs-node-io {:mvn/version "2.0.339"
@@ -66,6 +66,12 @@
            :cljs {:extra-deps {org.clojure/clojurescript {:mvn/version "1.12.145"}
                                thheller/shadow-cljs {:mvn/version "3.5.15"}}
                   :extra-paths ["test"]}
+           :clojurific {:extra-paths ["test" "test-clojurific"]
+                        :extra-deps {com.whimsical/clojurific {:mvn/version "0.12.16"}}
+                        :override-deps {org.clojure/clojurescript {:git/url "https://github.com/WhimsicalCode/clojurific"
+                                                                   :git/sha "74aa340e084ea4ef2cdca543277d7ac74970bbbc"
+                                                                   :deps/root "no-clojurescript"}}
+                        :jvm-opts ["-Xss32m"]}
            :benchmark {:extra-deps {metasoarous/oz {:mvn/version "2.0.0-alpha5"}
                                     org.clojure/tools.cli {:mvn/version "1.0.214"}}
                        :extra-paths ["benchmark/src"]

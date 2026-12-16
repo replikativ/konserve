@@ -5,6 +5,11 @@ All notable, user-visible changes to konserve are documented here.
 ## 0.9
 
 ### Added
+- **Clojurific.** The memory store, the Node filestore and the Boring
+  serializer run on [Clojurific](https://github.com/WhimsicalCode/clojurific)'s
+  native Node ES modules, checked in CI by `bin/test-clojurific`. See
+  "Clojurific on Node" in the README for the compiler override and the Node
+  `require` bridge.
 - Wrap store credentials with `konserve.secret/secret` or resolve them on
   demand with `konserve.secret/ref`. Plain strings under known credential
   keys still work and now trigger a warning once per key. See
@@ -25,6 +30,8 @@ All notable, user-visible changes to konserve are documented here.
   rejected (see `konserve.core/update-in`), so `up-fn` must be side-effect free.
 
 ### Changed
+- fress 0.4.317 -> 0.4.325, for ClojureScript: signed BigInts encode without
+  assigning to immutable locals, so they work in ES modules.
 - `AESGCMEncryptor` is now a type. The map constructor is gone and the
   positional constructor takes a key function. Use
   `konserve.encryptor/aes-gcm-encryptor` to construct one directly.

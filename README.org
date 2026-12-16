@@ -268,6 +268,23 @@ For Node.js environments, require the Node.js-specific file store:
     (def my-db (<! (k/create-store config {:sync? false}))))
 #+END_SRC
 
+**** Clojurific on Node
+
+Clojurific can use the same =konserve.core= and =konserve.node-filestore=
+namespaces. For the Clojure CLI, the =:clojurific= alias in [[file:deps.edn][deps.edn]]
+selects the ES module compiler; apply the same override in the consuming
+application. Fress 0.4.323 or later is required: earlier releases assign to
+immutable locals when encoding a signed BigInt, which ES modules refuse.
+
+=konserve.compressor= imports =@replikativ/zstd= directly, so install the
+npm dependencies (=npm ci=) before running the compiled modules.
+
+The Node backend and its =cljs-node-io= dependency use CommonJS =require=
+during initialization. Preload [[file:test-clojurific/node-require.mjs][the Node bridge]] before loading the compiled
+entry module (for example, =node --import ./node-require.mjs app.js=).
+Run =bin/test-clojurific= to exercise the memory store, Node filestore and
+Boring serializer under Clojurific.
+
 *** IndexedDB (Browser)
 
 [[https://developer.mozilla.org/en-US/docs/IndexedDB][IndexedDB]] backend for ClojureScript browser applications. Async-only, must be explicitly required.
