@@ -17,6 +17,9 @@ jobs:
     steps:
       - checkout
       - run:
+          name: Install npm dependencies
+          command: npm ci --omit=dev
+      - run:
           name: Run Konserve's ClojureScript suites on native Node ES modules
           command: bin/test-clojurific
 
