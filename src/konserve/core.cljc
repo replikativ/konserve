@@ -270,6 +270,8 @@
                                               store key
                                               (<?- (-exists? store key opts)))))))
 
+(declare check-with-revision-supported!)
+
 (defn get-in
   "Returns the value stored described by key. Returns nil if the key
    is not present, or the not-found value if supplied.
@@ -287,6 +289,7 @@
    (get-in store key-vec not-found {:sync? false}))
   ([store key-vec not-found opts]
    (log/trace :konserve/get-in {:key-vec key-vec})
+   (check-with-revision-supported! store opts)
    (async+sync (:sync? opts)
                *default-sync-translation*
                (konserve.metrics/measured-go store :get-in :api
@@ -407,6 +410,32 @@
      (konserve.metrics/measured store :revision :api (-revision store key opts))
      (konserve.metrics/measured-go store :revision :api (-revision store key opts)))))
 
+;; `:revision` IS SYSTEM-MANAGED. The 5-arity `update-in` and `assoc-in` hand the
+;; caller's metadata fn the metadata konserve built, revision included — and a fn
+;; that returned an OLD revision (or kept one it had read) would store a value
+;; under a token another reader already holds. That reader's fenced write would
+;; then compare equal against content it never saw. The fresh token is put back
+;; after the caller's fn, whatever it did.
+(defn- with-system-revision
+  [base meta-up-fn]
+  (if meta-up-fn
+    (fn [old]
+      (let [built (base old)]
+        (clojure.core/assoc (meta-up-fn built) :revision (:revision built))))
+    base))
+
+(defn- check-with-revision-supported!
+  "Refuse `:with-revision? true` on a store that cannot compare-and-set — a token
+   no write of its own would honour is worse than none. Reads and writes alike."
+  [store opts]
+  (when (and (:with-revision? opts)
+             (not (conditional-write? store)))
+    (throw (ex-info (str "This store has no revisions to report, so :with-revision? was refused. "
+                         "Handing back a token no write on this store can honour would be worse "
+                         "than not offering one.")
+                    {:type  :konserve/with-revision-unsupported
+                     :store (type store)}))))
+
 (defn check-conditional-supported!
   "Throw unless `store` can honour an `:expected-revision` in `opts`.
 
@@ -422,9 +451,12 @@
   ;; documented read-then-hand-it-back pattern would silently overwrite exactly
   ;; the keys someone tries it on first. `absent` is the way to say "no value
   ;; here"; nil is a mistake.
+  ;; FALSE IS REFUSED ON THE SAME TERMS: it is no more a token than nil, and it
+  ;; is just as falsy, so any truthiness gate would read it as "unconditional".
   (when (and (contains? opts :expected-revision)
-             (nil? (:expected-revision opts)))
-    (throw (ex-info (str ":expected-revision was nil, which is not a revision. Pass a token from "
+             (contains? #{nil false} (:expected-revision opts)))
+    (throw (ex-info (str ":expected-revision was " (pr-str (:expected-revision opts))
+                         ", which is not a revision. Pass a token from "
                          "konserve.core/revision, or konserve.core/absent to require that "
                          "the key does not exist. Writing unconditionally here would silently withhold "
                          "the guarantee that was asked for.")
@@ -432,14 +464,7 @@
   ;; `:with-revision?` is refused on the same terms. The read docstrings already
   ;; said so and the code did not: a store with no domain happily handed back a
   ;; token that no write of its own would ever accept.
-  (when (and (contains? opts :with-revision?)
-             (:with-revision? opts)
-             (not (conditional-write? store)))
-    (throw (ex-info (str "This store has no revisions to report, so :with-revision? was refused. "
-                         "Handing back a token no write on this store can honour would be worse "
-                         "than not offering one.")
-                    {:type  :konserve/with-revision-unsupported
-                     :store (type store)})))
+  (check-with-revision-supported! store opts)
   (when (and (contains? opts :expected-revision)
              (not (conditional-write? store)))
     (throw (ex-info (str "This store cannot honour :expected-revision, so the conditional write was refused. "
@@ -507,7 +532,7 @@
                                              (go-locked
                                               store (first key-vec)
                                               (let [base (partial meta-update (first key-vec) :edn)
-                                                    mfn  (if meta-up-fn (fn [old] (meta-up-fn (base old))) base)
+                                                    mfn  (with-system-revision base meta-up-fn)
                                                     result (<?- (-update-in store key-vec mfn up-fn opts))
                       ;; `:with-revision?` makes the result `[[old new] revision]`
                       ;; rather than `[old new]`, so destructuring it as the plain
@@ -569,7 +594,7 @@
                                              (go-locked
                                               store (first key-vec)
                                               (let [base   (partial meta-update (first key-vec) :edn)
-                                                    mfn    (if meta-up-fn (fn [old] (meta-up-fn (base old))) base)
+                                                    mfn    (with-system-revision base meta-up-fn)
                                                     result (<?- (-assoc-in store key-vec mfn val opts))]
                                                 (invoke-write-hooks! store {:api-op :assoc-in
                                                                             :key (first key-vec)
