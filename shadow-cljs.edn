@@ -8,7 +8,13 @@
 :deps {:aliases [:cljs]}
  :dev-http {8021 "out/browser-tests"}
  :builds
- {:app
+ {:disk-parity {:target :node-script
+                :main konserve.filestore-parity/-main
+                :output-to "out/disk-parity.js"}
+  :encoding-parity {:target :node-script
+                    :main konserve.encoding-parity/-main
+                    :output-to "out/encoding-parity.js"}
+  :app
   {:target :browser
    :output-dir "public/js"
    :modules {:main {:entries [konserve.core]}}}

@@ -245,6 +245,12 @@ The file store supports:
 - Custom =java.nio.file.FileSystem= instances via =:filesystem= parameter
 - Thoroughly tested using [[https://github.com/google/jimfs][Jimfs]] (Google's in-memory NIO filesystem)
 
+*** File Store (Jolt)
+
+The local file backend uses the same disk layout as the JVM and
+Node stores. It runs on Jolt 0.8.31 on Linux/Chez. See the
+[[file:test-jolt/README.md][Jolt setup and interoperability checks]] for dependencies and supported operations.
+
 *** File Store (Node.js)
 
 For Node.js environments, require the Node.js-specific file store:
@@ -532,6 +538,30 @@ too crowded.
 The function =konserve.gc/sweep!= allows you to provide a cut-off date to evict old keys
 and a whitelist for keys that should be kept.
 
+*** Store credentials
+
+Use =konserve.secret/ref= to keep credentials out of your configuration
+files. For example, an S3 store can read its credentials from the environment
+when the backend needs them.
+
+#+BEGIN_SRC clojure
+  (require '[konserve.secret :as secret])
+
+  (def store-config
+    {:backend :s3
+     :id #uuid "550e8400-e29b-41d4-a716-446655440000"
+     :region "us-west-1"
+     :bucket "my-bucket"
+     :access-key (secret/ref {:env "AWS_ACCESS_KEY_ID"})
+     :secret (secret/ref {:env "AWS_SECRET_ACCESS_KEY"})})
+#+END_SRC
+
+To open this store, add the =konserve-s3= dependency and require
+=konserve-s3.core=. Reuse the same store ID when reconnecting.
+If you already have a credential string, wrap it with =secret/secret=
+to redact it when printing. See [[file:doc/credentials.md][Credential handling]] for file references,
+custom providers, serialization and migration.
+
 *** Compression and Encryption
 
 Compression and encryption are supported by the default store implementation
@@ -554,19 +584,24 @@ used by all current backends except lmdb and memory.
 
 *Compression:*
 - =:lz4= — fast, JVM only. Compressor byte 1.
-- =:zstd= — smaller, JVM only. Compressor byte 2. Requires the optional
-  dependency =com.github.luben/zstd-jni=; without it, selecting =:zstd= throws
-  an actionable error rather than failing to load.
+- =:zstd= — smaller. Compressor byte 2, standard zstd frames with their content
+  size and a checksum. The JVM compresses with the pure-Java
+  [[https://github.com/replikativ/zstd-java][zstd-java]], a regular dependency;
+  ClojureScript with [[https://github.com/replikativ/zstd-js][@replikativ/zstd]],
+  a port of it that writes the same frames. Each frame is decompressed and
+  checked against its input before the blob is stored; set
+  =konserve.compressor/*verify-zstd-writes*= to false (with =alter-var-root=)
+  to skip that.
 
 On one 512-datom blob, zstd at its default level 3 was both **23x faster than
 LZ4-HC and roughly half the size** (69 us -> 2507 B against 1602 us -> 4767 B),
 which is why konserve's LZ4 stays the *fast* compressor: whoever selects =:lz4=
 wants speed, and ratio is what =:zstd= is for.
 
-Note for readers outside Clojure: konserve compresses through zstd-jni's
-streaming writer, which cannot know the total length before it starts, so the
-frame header carries **no content size**. A one-shot decompressor fails on
-these frames; use a streaming one. See =interop/read_konserve_blob.py=.
+Note for readers outside Clojure: konserve versions before zstd-java wrote
+byte-2 frames through zstd-jni's streaming writer, whose frame header carries
+**no content size**. A one-shot decompressor fails on those older frames; a
+streaming one reads both. See =interop/read_konserve_blob.py=.
 
 *Encryption:*
 - =:aes-gcm= — AES-256-GCM authenticated encryption. Each metadata/value

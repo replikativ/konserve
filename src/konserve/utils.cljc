@@ -3,6 +3,17 @@
             [konserve.protocols :as protocols]
             #?(:clj [replikativ.logging :as log])))
 
+#?(:clj
+   (defmacro with-backing-io
+     "Let a blocking backing run a complete async operation on its own worker."
+     [[env backing] & body]
+     #?(:jolt `(let [run# (fn [~env] ~@body)]
+                 (if-let [submit# (when-not (:sync? ~env)
+                                    (:konserve.impl.defaults/submit-blocking ~backing))]
+                   (submit# run# ~env)
+                   (run# ~env)))
+        :clj `(do ~@body))))
+
 (defn invert-map [m]
   (->> (map (fn [[k v]] [v k]) m)
        (into {})))
@@ -115,6 +126,27 @@
     (clojure.core/keys kvs)
     (clojure.core/map first kvs)))
 
+(defn supported-compressors
+  "The compressor types `store` can write on this platform, `:none` included,
+  or nil when it does not say: a backend that bypasses `DefaultStore` without
+  implementing `PEncodingSupport`. Treat nil as \"writes uncompressed\"."
+  [store]
+  (when (satisfies? protocols/PEncodingSupport store)
+    (protocols/-supported-compressors store)))
+
+(defn assoc-compressor
+  "See `konserve.core/assoc-compressor`. A store that does not implement
+  `PEncodingSupport` takes `:none` (it is returned as is) and refuses the rest."
+  [store type]
+  (if (satisfies? protocols/PEncodingSupport store)
+    (protocols/-assoc-compressor store type)
+    (if (= :none (or type :none))
+      store
+      (throw (ex-info (str "konserve: this store does not say which compressors "
+                           "it writes, so it cannot be given " (pr-str type) ".")
+                      {:type :konserve/unsupported-compressor
+                       :compressor type})))))
+
 (defn multi-key-capable?
   "Checks whether the store supports multi-key operations.
 
@@ -166,10 +198,18 @@
        (assert (some? async->sync))
        `(if ~sync?
           ~(clojure.walk/postwalk (fn [n]
-                                    (if-not (meta n)
-                                      (async->sync n n) ;; primitives have no metadata
+                                    (if-let [m (meta n)]
+                                      ;; Translate a type hint, but never ADD a
+                                      ;; `:tag` key: on a `(fn ...)` form, extra
+                                      ;; metadata makes ClojureScript wrap the
+                                      ;; function in `with-meta`, which in some
+                                      ;; positions (an `or` default, a fn that
+                                      ;; returns a fn) is emitted as invalid
+                                      ;; JavaScript.
                                       (with-meta (async->sync n n)
-                                        (update (meta n) :tag (fn [t] (async->sync t t))))))
+                                        (cond-> m
+                                          (contains? m :tag) (update :tag (fn [t] (async->sync t t)))))
+                                      (async->sync n n))) ;; primitives have no metadata
                                   async-code)
           ~async-code))))
 

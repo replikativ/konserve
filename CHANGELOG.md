@@ -2,9 +2,142 @@
 
 All notable, user-visible changes to konserve are documented here.
 
-## Unreleased
+## 0.9
 
 ### Added
+- Wrap store credentials with `konserve.secret/secret` or resolve them on
+  demand with `konserve.secret/ref`. Plain strings under known credential
+  keys still work and now trigger a warning once per key. See
+  [Credential handling](doc/credentials.md).
+- **Conditional writes on IndexedDB.** `:expected-revision` and
+  `:with-revision?` now work on the IndexedDB backend, with domain `:machine`:
+  the compare and the write are one readwrite transaction, atomic against every
+  tab and worker of the origin that runs a konserve version with this change.
+  A tab still running an earlier konserve writes without moving the fence, so
+  it is not ordered against conditional writers: a rollout must not leave
+  old-version writers on the same database. A key gets a small `<key>.cas`
+  fence record the first time a conditional write reads or creates it,
+  whether that write lands or is rejected; keys no conditional write has touched are stored
+  exactly as before, and existing databases need no upgrade. The backend now
+  refuses `:sync-blob?` `false` or `nil` at connect: it never persisted anything without
+  that flag, and a conditional write would have reported success unwritten.
+  A conditional `update-in` on this backend can run `up-fn` and still be
+  rejected (see `konserve.core/update-in`), so `up-fn` must be side-effect free.
+
+### Changed
+- `AESGCMEncryptor` is now a type. The map constructor is gone and the
+  positional constructor takes a key function. Use
+  `konserve.encryptor/aes-gcm-encryptor` to construct one directly.
+- **A lean JVM classpath.** The ClojureScript compiler and Closure (~25 MB)
+  no longer reach JVM consumers: hasch, superv.async, geheimnis and incognito
+  dropped it from their runtime dependencies, and it is excluded from the
+  ClojureScript-only libraries that declare it (fress, cljs-node-io,
+  cljs-cache). Those libraries stay runtime dependencies, so a ClojureScript
+  consumer lists nothing new beyond the compiler its build already has; on
+  the JVM they are a few KB that nothing loads. A JVM consumer's classpath
+  goes from 41 jars (33.0 MB) to 34 (7.6 MB).
+- **`cljs.cache` comes from `com.github.pkpkpk/cljs-cache` 1.0.21**, the
+  maintained release of the namespace, instead of `org.clojars.mmb90/cljs-cache`
+  0.1.4, which put a Boot test runner and core.async 0.2 on the classpath. A
+  project carrying both had two jars with the same namespace.
+- **lz4-java moves to `at.yawk.lz4/lz4-java` 1.15.0** (from
+  `org.lz4/lz4-java` 1.8.0), where lz4-java is maintained now. 1.8.0 has
+  CVE-2025-12183, CVE-2025-66566 and later advisories, one of them in
+  `LZ4FrameInputStream`, which reads every `:lz4` value; the fixed releases
+  exist only under the new coordinate (`org.lz4` 1.8.1 is a relocation POM).
+  The `net.jpountz.lz4` packages and the LZ4 frame format are unchanged, and
+  values written with 1.8.0 read back (tested against bytes 1.8.0 wrote). It
+  still targets Java 7. A consumer that excludes or pins `org.lz4/lz4-java`
+  should switch the coordinate, or both jars end up on the classpath.
+- clojure 1.12.7, hasch 0.4.104, superv.async 0.3.56.
+- **boring 0.1.42** (from 0.1.35). The JVM codec writes the same bytes; the
+  releases in between bring boring to Jolt. Boring stores written on Jolt now
+  hold every value type the JVM writes, doubles included, with the JVM's
+  bytes, limits and error types.
+- **On Jolt, stores report `:zstd` where libzstd loads.**
+  `available-compressors`, and so `supported-compressors` of a store, now
+  probes libzstd on Jolt instead of answering without it, so a library
+  choosing a compressor for new data can choose zstd there too.
+
+### Fixed
+- **`:revision` is system-managed.** A metadata fn passed to the 5-arity
+  `update-in` or `assoc-in` can no longer set the stored `:revision`: konserve
+  puts the freshly minted one back after the fn runs. A fn that carried an old
+  revision forward let a reader holding that revision fence successfully
+  against content it never saw.
+- **`:expected-revision false` is refused**, like `nil`, with
+  `:konserve/invalid-expected-revision`. It was accepted, and the memory and
+  lock-based default stores read it as "unconditional" and overwrote the key.
+- **Revision-bearing reads are refused on a store that cannot compare-and-set.**
+  `get`/`get-in` with `:with-revision? true` now throw
+  `:konserve/with-revision-unsupported` there, as `revision` already did,
+  instead of handing back a token no write on that store can honour.
+- **Create-if-absent is decided by whether the key exists.** An
+  `:expected-revision` of `absent` used to be compared with the stored
+  `:revision`, so a key whose metadata held the absent sentinel (possible
+  through a metadata fn before `:revision` was system-managed), or no metadata,
+  passed as missing and was overwritten. A stored `:revision` that is not a
+  minted token (absent, `false`, `nil`, blank, not a string) now never matches:
+  a token expectation against it is `:konserve/revision-unavailable`.
+
+### Added
+- **Ask a store which compressors it writes, and switch the one it writes new
+  values with.** `konserve.core/supported-compressors` returns the compressor
+  types a connected store can write on this platform (`:none` included), and
+  `konserve.core/assoc-compressor` returns the store writing new values with
+  another one; values already written keep theirs, since the compressor is
+  recorded per value. Every backend built on `DefaultStore` answers without
+  declaring anything. The memory store answers `#{:none}`, a tiered store
+  answers for its backend, and a backend with its own encoding that does not
+  implement `konserve.protocols/PEncodingSupport` answers nil, which callers
+  should read as "writes uncompressed". This lets a library choose a
+  compressor for new data only where it applies, instead of keeping a list of
+  backends.
+- **`:zstd` works on every platform.** On the JVM,
+  compressor byte 2 now uses the pure-Java
+  [zstd-java](https://github.com/replikativ/zstd-java), a regular dependency,
+  so it no longer needs `com.github.luben/zstd-jni` and works in GraalVM native
+  images. Each frame now declares its content size and carries a checksum, and
+  is compressed and decompressed in one call instead of through a stream per
+  blob. ClojureScript now compresses too, through the npm package
+  [@replikativ/zstd](https://github.com/replikativ/zstd-js) (a port of
+  zstd-java that writes the same frames), which shadow-cljs installs from
+  konserve's `deps.cljs`. Blobs written through zstd-jni stay readable on both
+  platforms. Every zstd frame is decompressed and compared with its input
+  before the blob is stored (`konserve.compressor/*verify-zstd-writes*`,
+  default true), so a compressor bug fails the write instead of losing data;
+  it costs one decompression per zstd write. Requirements and changes that
+  come with it:
+  - zstd-java needs JDK 17, and konserve now loads it on the JVM whether or
+    not `:zstd` is selected. konserve therefore needs JDK 17 or newer.
+  - `@replikativ/zstd` is an ES module. Node targets need Node 20.19 or newer,
+    or 22.12 or newer, to `require` it.
+  - `zstd-compressor` accepts its `level` argument and ignores it: zstd-java
+    has one level.
+  - On Jolt, byte 2 uses the system libzstd through `jolt.ffi`, declared as an
+    optional `:jolt/native`. It writes level-3 frames with content size and
+    checksum, verified like the JVM's, and reads what zstd-java, the
+    ClojureScript compressor and zstd-jni wrote, including concatenated and
+    skippable frames. Without libzstd, konserve still loads and byte 2 throws
+    `:konserve/unsupported-compressor` when used (previously
+    `:konserve/missing-optional-dependency` when zstd-jni was absent).
+    When konserve comes from a jar, whose `deps.edn` Jolt does not read, the
+    first zstd use loads libzstd from the same candidates.
+    `interop/check-jolt-encoding.sh` checks that the JVM and Node read zstd
+    stores Jolt wrote and Jolt reads theirs, and that Jolt and the JVM read
+    each other's AES stores.
+- **Paged GC sweeps and non-atomic batch deletion.** `konserve.gc/sweep!`
+  reads key metadata one page at a time where a store supports it
+  (`PKeyPage`; `k/key-page`), instead of materializing every key, and deletes
+  through `k/batch-dissoc` (`PBatchDelete`), a non-atomic batch independent of
+  the atomic `multi-*` operations: missing keys count as deleted, and a
+  partial failure throws with `:deleted` and `:failed`. `DefaultStore` serves
+  it from a backing's native batch delete (`PBatchDeleteBackingStore`), or
+  from its atomic `-multi-delete-blobs` in chunks of 100 keys (JDBC, Redis,
+  RocksDB, DynamoDB), for in-place backings. The sweep keeps its arities and
+  adds bounded fallback concurrency, cancellation and a statistics-only
+  result. A scan is not a snapshot: the write-guard cutoff must still be read
+  before marking.
 - **Authenticated encryption with `:aes-gcm`.** AES-256-GCM encrypts complete
   serialized metadata and value segments, with fresh per-segment salt and
   associated data binding ciphertext to its layout version, key and slot.
@@ -26,6 +159,118 @@ All notable, user-visible changes to konserve are documented here.
   site.
 
 ### Fixed
+- **A function literal inside `async+sync` compiles under ClojureScript.** The
+  macro's rewrite of the synchronous branch added `:tag nil` to every form
+  that carried metadata but no type hint. On a `(fn ...)` form, ClojureScript
+  then wraps the function in `with-meta`, and in some positions (an `or`
+  default, a function returning a function) emits invalid JavaScript
+  (`with_meta(return (function ...`), so the namespace fails to load. The
+  rewrite now translates an existing type hint and adds none.
+- **A tiered write-through `multi-assoc`, `multi-dissoc` or `dissoc` is no
+  longer undone by an older read-through fill.** `assoc-in` and `update-in`
+  already changed the frontend under the cache lock and advanced the cache
+  generation; these three did not. A fill that read a key before the write
+  could then write the old value back into the frontend (a deleted key came
+  back), and `:frontend-first` reads returned it from then on. They now commit
+  to the backend first and change the frontend under the lock. A failed
+  frontend `multi-assoc` evicts its keys instead of only logging, and a failed
+  eviction throws `:konserve/tiered-cache-invalidation-failed` with
+  `:backend-committed? true`, naming the keys under `:keys` (and, for one
+  key, `:key` as before). On ClojureScript a synchronous write that finds the
+  lock held still only evicts, so a fill already past its check can restore
+  old values, as for `assoc-in`.
+- **`batch-dissoc` on a lock-free store (LMDB) accepts every key the store
+  accepts.** It ordered its per-key locks by hashing each key, also on lock-free
+  stores, which take no locks: hasch cannot hash some key types, e.g.
+  `java.time.Instant`, so such a key made the batch throw before the store saw
+  it. A lock-free store's keys are no longer hashed; a store that takes locks
+  still orders them by hash. On `DefaultStore`, logical keys that share a physical key
+  (`\a` and `"a"`) were deleted but the result was then rejected as incomplete;
+  the physical key's outcome is now reported for each of them. Its `:dissoc`
+  write hooks run after the batch's locks are released: a hook that read another
+  key of the same batch waited on a lock its own batch held.
+- **konserve's in-process locks are mutexes, not token channels.** The
+  per-key store locks (`locked`, `go-locked`) and the tiered store's cache lock
+  were core.async channels holding one token. On the JVM a channel accepts at
+  most 1024 pending takes: with 3,000 async writers on one key of a memory
+  store, 987 writes ended without a result and up to 958 ran inside the "lock"
+  at once. A take that failed, or an interrupted synchronous waiter, released a
+  token it never held. The locks are now `konserve.impl.mutex`: an atom with a
+  queue of waiters, no waiter limit, a wait that does not complete (an
+  interrupted thread; on Jolt a go block or fiber interrupted or killed while
+  parked) gives up its place or passes on a lock handed to it meanwhile, and
+  the lock is taken before the bracket that releases it. Waiters are served in
+  arrival order, synchronous and asynchronous alike, so code taking several
+  keys must take them in one consistent order. `get-lock` returns
+  such a lock instead of a channel. On Jolt, an interrupt that lands between
+  the lock's own steps is not covered.
+- **A synchronous ClojureScript operation on a key held by an asynchronous one
+  throws** (`:konserve/sync-lock-contention`). It used to run inside the
+  holder's critical section and then release the holder's lock. ClojureScript
+  cannot wait synchronously; the asynchronous API waits. A synchronous
+  single-key write-through write (`assoc`, `update` and their `-in` forms) to
+  a tiered store whose cache lock an async operation holds still succeeds and
+  evicts the key from the frontend. Batch writes are unchanged.
+- **go-checking and per-key locks:** under `clojure.core.async.go-checking`, a
+  synchronous call inside a go block that would wait for a per-key lock throws,
+  as `<!!` does; one that finds the lock free proceeds. The tiered cache's
+  synchronous lock take checks whether or not the lock is free, as before. The
+  flag is read when konserve loads; core.async reads it when it loads.
+- **Write-hook `:value` is documented per operation.** For `assoc` and
+  `assoc-in` it is the value written at `:key-vec` (the leaf of a nested
+  write), so a consumer that follows the store replays it there with
+  `assoc-in`; for `update` and `update-in` it is the key's whole value after
+  the update, since the update function cannot be replayed. A consumer that
+  took a nested `assoc-in`'s `:value` as the key's whole value (konserve-sync
+  did) replicated the leaf as the key's value. The compliance test checks both
+  shapes for every store.
+- **A tiered store with `:read-policy :frontend-first` caches a key's whole
+  value or nothing (reads, and `:write-through` writes).** A cold nested read
+  (`get-in [:k :a]`) cached `{:a ...}` as the value of `:k`; a read whose path
+  the cached value lacked wrote the backend's path into it; and a
+  write-through nested write (`assoc-in`, `update-in`) to a key the frontend
+  did not hold cached only the written path. Later reads of `:k` took that as
+  the whole value and lost every other field. Present since the tiered store
+  was added. A read is now a cache hit when the frontend holds the key,
+  whatever the path finds in its value (a path the value lacks returns the
+  caller's not-found value; a file-store frontend answered `nil`), and a cold
+  read of a path that
+  resolves caches the key's whole value; its frontend write hook reports `[k]`
+  and that value. A frontend that is itself a tiered store therefore receives
+  whole values, into its own backend too under `:write-through`: it is a cache
+  of this store's backend. Such a frontend is asked for a nested path rather
+  than the whole key, so a read of a path that resolves nowhere starts no fill
+  in it either. A write-through nested write (without a revision
+  option, which evicts as before) to a key the frontend does not hold leaves
+  it uncached instead of replaying, and a top-level update caches the value
+  the backend stored (replayed on an empty frontend, it ran the function on
+  nothing: backend `10`, `(update store k (fnil inc 0))` cached `1`); a key the
+  frontend holds is replayed onto as before. A persistent frontend (IndexedDB,
+  a file store) keeps partial entries written before the upgrade; under
+  `:write-through` or `:write-around` its entries are disposable and can be
+  cleared, but under `:write-behind` or `:frontend-only` it may hold the only
+  copy of recent writes. Still open: under `:write-behind` and
+  `:frontend-only` a nested write or update to a key the frontend does not hold
+  caches the written path alone, and a fill writes `:edn` metadata whatever
+  the backend's metadata says.
+- **A tiered store's cache fills no longer block core.async dispatch threads
+  while they wait for the cache lock (JVM).** A `:frontend-first` read that
+  misses the frontend starts a fill of the frontend that the read does not wait
+  for. For a synchronous read that fill waited for the cache lock by blocking
+  its core.async dispatch thread; while an asynchronous operation held the
+  lock, more cold reads than dispatch threads stalled the pool, including the
+  holder that would release the lock. Fills now park on the lock in either read
+  mode; the frontend write is still synchronous for a synchronous read. Under
+  `clojure.core.async.go-checking` the blocking wait threw, so a synchronous
+  read never warmed the cache; it now warms a frontend that is not itself a
+  tiered store, as it does without go-checking, and so with the same known
+  gaps: a delete, batch or binary write, or a write under another policy does
+  not advance the cache generation, so a fill queued before one can write the
+  older value back. Work in a fill that blocks by itself (a single-key fill into a
+  write-through tiered frontend, or a write hook that writes synchronously to
+  the store while the lock is held) can still hold a dispatch thread.
+  ClojureScript is unchanged: a synchronous read's fill is dropped when the
+  lock is held.
 - **A throwing write hook never reaches the writer.** Hooks run after the write
   has committed, but the catch covered `Exception` only (JVM) and `js/Error`
   only (CLJS), so an `Error` such as core.async's `AssertionError` on an

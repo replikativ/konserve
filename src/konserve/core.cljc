@@ -1,6 +1,7 @@
 (ns konserve.core
   (:refer-clojure :exclude [get get-in update update-in assoc assoc-in exists? dissoc keys])
-  (:require [clojure.core.async :refer [chan put! poll!]]
+  (:require [clojure.core.async]
+            [konserve.impl.mutex :as mutex]
             [hasch.core :as hasch]
             [konserve.encryptor :as encryptor]
             [konserve.protocols :as protocols :refer [PConditionalWrite -conditional-write-domain -revision
@@ -39,8 +40,13 @@
    {:api-op :assoc-in|:assoc|:update-in|:update|:dissoc|:bassoc|:multi-assoc
     :key <top-level key>
     :key-vec <full key path> (for assoc-in/update-in)
-    :value <written value>
-    :old-value <previous value> (for update operations)
+    :value <for assoc/assoc-in, the value written at :key-vec: for a nested
+            key-vec the leaf, not the key's whole value, so a consumer that
+            follows the store replays it with assoc-in at :key-vec; for
+            update/update-in, the key's whole value after the update as the
+            store returns it (konserve's stores do), since the update function
+            cannot be replayed; for bassoc, the value as given>
+    :old-value <the key's previous value> (for update operations)
     :kvs <the multi-assoc batch, forwarded VERBATIM — a map, or an ordered seq of
           [k v] pairs whose order is the apply order (see multi-assoc)>}
 
@@ -86,26 +92,18 @@
 ;; strategies are added without touching callers (OCP).
 
 (defprotocol PLockRegistry
-  "Per-key in-process lock lifecycle. A lock is a core.async channel used as a
-   binary semaphore (holds one :unlocked token while free)."
+  "Per-key in-process lock lifecycle. A lock is a `konserve.impl.mutex`."
   (-acquire-lock [this key]
-    "Register intent on `key` and return its unlocked semaphore channel.")
+    "Register intent on `key` and return its lock.")
   (-release-lock [this key]
     "Release `key`; reclaim the registry entry once no holder remains. Returns nil."))
 
 ;; Pure registry calculations — no I/O, trivially unit-testable ----------------
 
-(defn- unlocked-chan
-  "A fresh channel preloaded with one :unlocked semaphore token."
-  []
-  (let [c (chan)]
-    (put! c :unlocked)
-    c))
-
 (defn- fresh-lock
   "A new refcounted registry entry: an unlocked lock held by one acquirer."
   []
-  {:ch (unlocked-chan) :n 1})
+  {:ch (mutex/mutex) :n 1})
 
 (defn- acquire-entry
   "Bump the refcount of `key`'s lock in registry map `m`, inserting `entry` when
@@ -141,9 +139,9 @@
 
 (defrecord LockFreeRegistry []
   ;; MVCC backends (LMDB, …) serialize internally, so locks need not be tracked:
-  ;; hand out a throwaway unlocked channel and register nothing.
+  ;; hand out a throwaway free lock and register nothing.
   PLockRegistry
-  (-acquire-lock [_ _key] (unlocked-chan))
+  (-acquire-lock [_ _key] (mutex/mutex))
   (-release-lock [_ _key] nil))
 
 (def ^:private lock-free-registry
@@ -160,11 +158,11 @@
 ;; Public API — single level of abstraction, delegate to the strategy ----------
 
 (defn get-lock
-  "Acquire `store`/`key`'s in-process lock channel, registering intent. MUST be
-   paired with `release-lock` so the entry is reclaimed when the last holder
-   releases — otherwise the registry grows one channel per distinct key for the
-   store's lifetime (unbounded heap retention). Lock-free stores get a throwaway
-   channel."
+  "`store`/`key`'s in-process lock (a `konserve.impl.mutex`), registering
+   intent; it is not taken yet. MUST be paired with `release-lock` so the entry
+   is reclaimed when the last holder releases — otherwise the registry grows one
+   lock per distinct key for the store's lifetime (unbounded heap retention).
+   Lock-free stores get a throwaway lock."
   [store key]
   (-acquire-lock (store-lock-registry store) key))
 
@@ -175,26 +173,41 @@
   [store key]
   (-release-lock (store-lock-registry store) key))
 
-(defn wait [lock]
-  #?(:clj (while (not (poll! lock))
-            (Thread/sleep (long (rand-int 20))))
-     :cljs (when-not (some-> lock poll!)
-             (log/debug :konserve/lock-not-active "WARNING: konserve lock is not active. Only use the synchronous variant with the memory store in JavaScript."))))
+(defn wait
+  "Take `lock` for a synchronous operation; returns true once it is held.
+
+   Where a thread can block (JVM, Jolt) this waits. ClojureScript cannot wait
+   synchronously: the lock's holder is an asynchronous operation that can only
+   finish on the event loop the waiting caller would occupy. A key that is
+   taken is therefore a contention error there, as for the tiered cache, rather
+   than an operation run inside another's critical section."
+  [lock]
+  #?(:cljs (or (mutex/try-acquire! lock)
+               (throw (ex-info (str "A synchronous konserve operation found its key locked by an "
+                                    "asynchronous one. ClojureScript cannot wait synchronously; use "
+                                    "the asynchronous API for this key.")
+                               {:type :konserve/sync-lock-contention})))
+     :default (mutex/acquire-sync! lock)))
 
 #_{:clj-kondo/ignore [:clojure-lsp/unused-public-var]}
 (defmacro locked [store key & code]
+  ;; The lock is taken outside the bracket that releases it: a wait that fails
+  ;; (an interrupted thread) must not release a lock it does not hold. Every
+  ;; step after the lock is taken, metrics and logging included, is inside it.
   `(let [s# ~store
          k# ~key
          l# (get-lock s# k#)]
      (try
-       (let [t0# (konserve.metrics/start)]
-         (wait l#)
-         (konserve.metrics/finish! s# :lock :lock t0#))
-       (log/trace :konserve/acquired-spin-lock {:key k#})
-       ~@code
+       (let [t0# (konserve.metrics/start)
+             _# (wait l#)]
+         (try
+           (konserve.metrics/finish! s# :lock :lock t0#)
+           (log/trace :konserve/acquired-spin-lock {:key k#})
+           ~@code
+           (finally
+             (konserve.impl.mutex/release! l#)
+             (log/trace :konserve/released-spin-lock {:key k#}))))
        (finally
-         (log/trace :konserve/releasing-spin-lock {:key k#})
-         (put! l# :unlocked)
          (release-lock s# k#)))))
 
 (defmacro go-locked [store key & code]
@@ -205,14 +218,27 @@
       (try
         ;; Closure-free on purpose: this macro is inlined wherever a store is
         ;; locked, and a go block per lock would blow up a method's size.
-        (let [t0# (konserve.metrics/start)]
-          (<?- l#)
-          (konserve.metrics/finish! s# :lock :lock t0#))
-        (log/trace :konserve/acquired-go-lock {:key k#})
-        ~@code
+        (let [t0# (konserve.metrics/start)
+              wait# (konserve.impl.mutex/acquire l#)]
+          ;; A wait that does not complete (a go block or fiber interrupted or
+          ;; killed while parked, as Jolt can) gives up its place in a
+          ;; `finally`, which a killed Jolt fiber still runs, or the release
+          ;; that reaches it would hand the lock to nobody.
+          (let [done# (volatile! false)]
+            (try
+              (clojure.core.async/<! (konserve.impl.mutex/wait-chan wait#))
+              (vreset! done# true)
+              (finally
+                (when-not @done# (konserve.impl.mutex/abandon! l# wait#)))))
+          ;; from here on the lock is held: everything is inside the bracket
+          (try
+            (konserve.metrics/finish! s# :lock :lock t0#)
+            (log/trace :konserve/acquired-go-lock {:key k#})
+            ~@code
+            (finally
+              (konserve.impl.mutex/release! l#)
+              (log/trace :konserve/released-go-lock {:key k#}))))
         (finally
-          (log/trace :konserve/releasing-go-lock {:key k#})
-          (put! l# :unlocked)
           (release-lock s# k#))))))
 
 ;; Optional locking macros - skip locking for lock-free stores (MVCC backends)
@@ -244,6 +270,8 @@
                                               store key
                                               (<?- (-exists? store key opts)))))))
 
+(declare check-with-revision-supported!)
+
 (defn get-in
   "Returns the value stored described by key. Returns nil if the key
    is not present, or the not-found value if supplied.
@@ -261,6 +289,7 @@
    (get-in store key-vec not-found {:sync? false}))
   ([store key-vec not-found opts]
    (log/trace :konserve/get-in {:key-vec key-vec})
+   (check-with-revision-supported! store opts)
    (async+sync (:sync? opts)
                *default-sync-translation*
                (konserve.metrics/measured-go store :get-in :api
@@ -381,6 +410,32 @@
      (konserve.metrics/measured store :revision :api (-revision store key opts))
      (konserve.metrics/measured-go store :revision :api (-revision store key opts)))))
 
+;; `:revision` IS SYSTEM-MANAGED. The 5-arity `update-in` and `assoc-in` hand the
+;; caller's metadata fn the metadata konserve built, revision included — and a fn
+;; that returned an OLD revision (or kept one it had read) would store a value
+;; under a token another reader already holds. That reader's fenced write would
+;; then compare equal against content it never saw. The fresh token is put back
+;; after the caller's fn, whatever it did.
+(defn- with-system-revision
+  [base meta-up-fn]
+  (if meta-up-fn
+    (fn [old]
+      (let [built (base old)]
+        (clojure.core/assoc (meta-up-fn built) :revision (:revision built))))
+    base))
+
+(defn- check-with-revision-supported!
+  "Refuse `:with-revision? true` on a store that cannot compare-and-set — a token
+   no write of its own would honour is worse than none. Reads and writes alike."
+  [store opts]
+  (when (and (:with-revision? opts)
+             (not (conditional-write? store)))
+    (throw (ex-info (str "This store has no revisions to report, so :with-revision? was refused. "
+                         "Handing back a token no write on this store can honour would be worse "
+                         "than not offering one.")
+                    {:type  :konserve/with-revision-unsupported
+                     :store (type store)}))))
+
 (defn check-conditional-supported!
   "Throw unless `store` can honour an `:expected-revision` in `opts`.
 
@@ -396,9 +451,12 @@
   ;; documented read-then-hand-it-back pattern would silently overwrite exactly
   ;; the keys someone tries it on first. `absent` is the way to say "no value
   ;; here"; nil is a mistake.
+  ;; FALSE IS REFUSED ON THE SAME TERMS: it is no more a token than nil, and it
+  ;; is just as falsy, so any truthiness gate would read it as "unconditional".
   (when (and (contains? opts :expected-revision)
-             (nil? (:expected-revision opts)))
-    (throw (ex-info (str ":expected-revision was nil, which is not a revision. Pass a token from "
+             (contains? #{nil false} (:expected-revision opts)))
+    (throw (ex-info (str ":expected-revision was " (pr-str (:expected-revision opts))
+                         ", which is not a revision. Pass a token from "
                          "konserve.core/revision, or konserve.core/absent to require that "
                          "the key does not exist. Writing unconditionally here would silently withhold "
                          "the guarantee that was asked for.")
@@ -406,14 +464,7 @@
   ;; `:with-revision?` is refused on the same terms. The read docstrings already
   ;; said so and the code did not: a store with no domain happily handed back a
   ;; token that no write of its own would ever accept.
-  (when (and (contains? opts :with-revision?)
-             (:with-revision? opts)
-             (not (conditional-write? store)))
-    (throw (ex-info (str "This store has no revisions to report, so :with-revision? was refused. "
-                         "Handing back a token no write on this store can honour would be worse "
-                         "than not offering one.")
-                    {:type  :konserve/with-revision-unsupported
-                     :store (type store)})))
+  (check-with-revision-supported! store opts)
   (when (and (contains? opts :expected-revision)
              (not (conditional-write? store)))
     (throw (ex-info (str "This store cannot honour :expected-revision, so the conditional write was refused. "
@@ -455,10 +506,20 @@
   `opts` may carry **`:expected-revision`** — a token from [[revision]], or
   `konserve.core/absent` for \"the key must not exist\". The update then
   happens only if the stored revision is still that one, and otherwise throws
-  `:konserve/revision-mismatch` having written nothing and WITHOUT running
-  `up-fn`. Use it when the decision to update was made from an earlier read and
-  must not silently drift; plain `update-in` remains the tool for \"recompute from
-  whatever is current\", since `up-fn` already sees the current value.
+  `:konserve/revision-mismatch` having written nothing. Use it when the decision
+  to update was made from an earlier read and must not silently drift; plain
+  `update-in` remains the tool for \"recompute from whatever is current\", since
+  `up-fn` already sees the current value.
+
+  WHETHER `up-fn` RUNS ON A REJECTED UPDATE depends on when the conflict is
+  found. A revision that is already stale when the store reads the old value is
+  rejected before `up-fn` runs, on every store. A store that fences
+  OPTIMISTICALLY — the comparison is made again by the storage layer as the
+  value is written (IndexedDB's transaction, a conditional PUT) — can find a
+  writer that landed after that read; it has then already run `up-fn`, and
+  refuses the write all the same. So `up-fn` must be free of side effects: it may
+  run for an update that is then rejected. The stored value and the write hooks
+  are unaffected either way — nothing is written and no hook fires.
 
   **`:with-revision? true`** additionally reports the revision the update
   PRODUCED, changing the result shape from `[old new]` to `[[old new] revision]`.
@@ -481,7 +542,7 @@
                                              (go-locked
                                               store (first key-vec)
                                               (let [base (partial meta-update (first key-vec) :edn)
-                                                    mfn  (if meta-up-fn (fn [old] (meta-up-fn (base old))) base)
+                                                    mfn  (with-system-revision base meta-up-fn)
                                                     result (<?- (-update-in store key-vec mfn up-fn opts))
                       ;; `:with-revision?` makes the result `[[old new] revision]`
                       ;; rather than `[old new]`, so destructuring it as the plain
@@ -543,7 +604,7 @@
                                              (go-locked
                                               store (first key-vec)
                                               (let [base   (partial meta-update (first key-vec) :edn)
-                                                    mfn    (if meta-up-fn (fn [old] (meta-up-fn (base old))) base)
+                                                    mfn    (with-system-revision base meta-up-fn)
                                                     result (<?- (-assoc-in store key-vec mfn val opts))]
                                                 (invoke-write-hooks! store {:api-op :assoc-in
                                                                             :key (first key-vec)
@@ -902,6 +963,108 @@
                                                        (throw e))
                                                      :cljs (throw e)))))))))
 
+(defn batch-delete-capable?
+  "True for native non-atomic batch deletion; says nothing about multi-key writes."
+  [store]
+  (and (satisfies? protocols/PBatchDelete store) (protocols/-supports-batch-delete? store)))
+
+(defn paged-keys? [store]
+  (and (satisfies? protocols/PKeyPage store) (protocols/-supports-key-pages? store)))
+
+(defn key-page
+  "Read one page of logical key metadata. nil cursor starts; returned nil ends.
+   Pages are not a snapshot; collectors must coordinate with publishers."
+  ([store cursor] (key-page store cursor {}))
+  ([store cursor opts]
+   (when-not (paged-keys? store)
+     (throw (ex-info "Store does not support paginated keys." {:type :konserve/key-pages-unavailable})))
+   (let [limit (:limit opts 1000)]
+     (when-not (pos-int? limit)
+       (throw (ex-info "Page limit must be a positive integer." {:type :konserve/key-page-invalid-limit})))
+     (async+sync (:sync? opts) *default-sync-translation*
+                 (go-try-
+                  (let [page (<?- (protocols/-key-page store cursor (clojure.core/assoc opts :limit limit)))]
+                    (when (or (not (map? page)) (not (sequential? (:keys page))) (> (count (:keys page)) limit)
+                              (and (:cursor page) (= cursor (:cursor page))))
+                      (throw (ex-info "Invalid or stalled metadata page." {:type :konserve/key-page-invalid-result})))
+                    page))))))
+
+(defn batch-dissoc
+  "Delete a native batch, without an atomic multi-key guarantee. Returns the
+   deleted logical keys. Missing keys count as successfully deleted. Every
+   request is accounted for; partial failure throws with :deleted and :failed.
+   In-process per-key locks are held across the backend call (a lock-free
+   store takes none, and its keys are not hashed for lock order); cross-process
+   coordination remains the caller's responsibility. Conditional deletes are
+   deliberately rejected.
+
+   A backing serves the batch natively, or from its atomic multi-key delete,
+   which must delete every key it is given. On Jolt, a fiber killed while the
+   backing works releases the locks before that work finishes."
+  ([store keys] (batch-dissoc store keys {}))
+  ([store keys opts]
+   (refuse-conditional-unsupported! "batch-dissoc" opts)
+   (when-not (batch-delete-capable? store)
+     (throw (ex-info "Store does not support native batch deletion." {:type :konserve/batch-delete-unavailable})))
+   (let [keys (vec (distinct keys))]
+     (async+sync (:sync? opts) *default-sync-translation*
+                 (konserve.metrics/measured-go store :batch-dissoc :api
+                                               (go-try-
+                                                (let [held (atom [])
+                                                      ;; the result is taken and checked while the locks are held;
+                                                      ;; hooks run after they are released, so a hook may read or
+                                                      ;; write other keys of the batch without waiting on its own
+                                                      ;; batch's locks
+                                                      {:keys [deleted failed] :as result}
+                                                      (try
+                                                        ;; All callers use one order to avoid deadlock: the
+                                                        ;; physical key, then the logical key, since keys such
+                                                        ;; as \a and "a" share a physical key but not a lock.
+                                                        ;; A lock-free store takes no locks, so its keys are
+                                                        ;; not hashed (hasch cannot hash every key type such a
+                                                        ;; store accepts, e.g. java.time.Instant).
+                                                        (doseq [key (if (lock-free? store)
+                                                                      []
+                                                                      (sort-by (juxt #(str (hasch/uuid %)) pr-str) keys))]
+                                                          (let [lock (get-lock store key)
+                                                                acquired (volatile! false)]
+                                                            ;; counted as held once taken; until then the registry
+                                                            ;; reference is returned in a `finally`, which a killed
+                                                            ;; Jolt fiber still runs (it skips `catch`)
+                                                            (try
+                                                              (if (:sync? opts)
+                                                                (wait lock)
+                                                                (let [w (mutex/acquire lock)
+                                                                      done (volatile! false)]
+                                                                  (try
+                                                                    (clojure.core.async/<! (mutex/wait-chan w))
+                                                                    (vreset! done true)
+                                                                    (finally
+                                                                      (when-not @done (mutex/abandon! lock w))))))
+                                                              (vreset! acquired true)
+                                                              (finally
+                                                                (when-not @acquired (release-lock store key))))
+                                                            (swap! held conj [key lock])))
+                                                        (let [result (if (empty? keys) {:deleted #{} :failed {}}
+                                                                         (<?- (protocols/-batch-delete store keys opts)))
+                                                              {:keys [deleted failed]} result]
+                                                          (when-not (and (set? deleted) (map? failed)
+                                                                         (= (set keys) (into deleted (clojure.core/keys failed)))
+                                                                         (not-any? #(contains? failed %) deleted))
+                                                            (throw (ex-info "Batch deletion result did not account for every requested key."
+                                                                            {:type :konserve/batch-delete-invalid-result})))
+                                                          result)
+                                                        (finally
+                                                          (doseq [[key lock] (reverse @held)]
+                                                            (mutex/release! lock)
+                                                            (release-lock store key))))]
+                                                  (doseq [key deleted]
+                                                    (invoke-write-hooks! store {:api-op :dissoc :key key}))
+                                                  (when (seq failed)
+                                                    (throw (ex-info "Native batch deletion partially failed."
+                                                                    (clojure.core/assoc result :type :konserve/batch-delete-incomplete))))
+                                                  deleted)))))))
+
 (defn append
   "Append the Element to the log at the given key or create a new append log there.
   This operation only needs to write the element and pointer to disk and hence is useful in write-heavy situations."
@@ -1103,6 +1266,27 @@
   "Assoc the given serializers onto the store, taking effect immediately."
   [store serializers]
   (-assoc-serializers store serializers))
+
+(defn supported-compressors
+  "The compressor types `store` can write on this platform, `:none` included,
+  or nil when the store does not say. Every store built on konserve's
+  `DefaultStore` answers; a backend with its own encoding answers only if it
+  implements `konserve.protocols/PEncodingSupport`. Treat nil as \"writes
+  uncompressed\". Ask before choosing a compressor for new data, e.g.
+  `(contains? (supported-compressors store) :zstd)`."
+  [store]
+  (konserve.utils/supported-compressors store))
+
+(defn assoc-compressor
+  "`store`, writing new values with compressor `type` (`:lz4`, `:zstd` or
+  `:none`), taking effect immediately. Values already written keep theirs: the
+  compressor is recorded per value, so a store can hold both. Throws
+  `:konserve/unsupported-compressor` when the store cannot write `type`.
+  The store's remembered connect config (`konserve.store/store-config`) is
+  not changed: a store connected again from it writes the configured
+  compressor, so a caller that switched re-applies its choice on connect."
+  [store type]
+  (konserve.utils/assoc-compressor store type))
 
 ;; =============================================================================
 ;; Unified Store Interface (re-exported from konserve.store)

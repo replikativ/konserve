@@ -1,6 +1,7 @@
 (ns konserve.memory-test
   (:require [clojure.core.async :as a :refer [go <! take! #?(:clj <!!)]]
-            [clojure.test :refer [deftest #?(:cljs async)]]
+            [clojure.test :refer [deftest is #?(:cljs async)]]
+            [konserve.core :as k]
             [konserve.compliance-test :refer [#?(:clj compliance-test)
                                               async-compliance-test conditional-write-compliance-test
                                               async-conditional-write-compliance-test]]
@@ -195,3 +196,11 @@
   ;; failure the capability exists to prevent. The test itself runs only its sync
   ;; arm under cljs — see `conditional-write-compliance-test`.
   (conditional-write-compliance-test (new-mem-store (atom {}) {:sync? true})))
+
+(deftest memory-store-compresses-nothing
+  (let [store (connect-mem-store (atom {}) :opts {:sync? true})]
+    (is (= #{:none} (k/supported-compressors store)))
+    (is (identical? store (k/assoc-compressor store :none)))
+    (is (= :konserve/unsupported-compressor
+           (try (k/assoc-compressor store :zstd) nil
+                (catch #?(:clj Exception :cljs :default) e (:type (ex-data e))))))))

@@ -2,38 +2,39 @@
   "Default implementation of the high level protocol given a binary backing implementation as defined in the storage-layout namespace."
   (:require
    [clojure.core.async :refer [<! timeout] :as async]
-   [clojure.string :refer [ends-with?]]
+   [clojure.string :refer [ends-with? blank?]]
    [hasch.core :refer [uuid]]
    [konserve.metrics :as metrics]
    [konserve.serializers :refer [key->serializer]]
-   [konserve.compressor :refer [get-compressor null-compressor]]
+   [konserve.compressor :refer [available-compressors get-compressor null-compressor]]
    [konserve.encryptor :refer [associated-data encrypting? get-encryptor null-encryptor
                                assert-readable! validate-policy!]]
    [konserve.protocols :as protocols :refer [PEDNKeyValueStore
                                              PBinaryKeyValueStore
                                              -serialize -deserialize -encrypt -decrypt
                                              PAssocSerializers
+                                             PEncodingSupport
                                              PKeyIterable
                                              PMultiKeySupport PConditionalWrite
                                              PMultiKeyEDNValueStore
                                              PWriteHookStore]]
    #?(:clj [konserve.nio-helpers :as nio])
-   [konserve.impl.storage-layout :refer [-streaming-binary-write? -atomic-move -create-store -store-exists?
-                                         PBackingOpen -open-store
-                                         -copy -create-blob -delete-blob -blob-exists?
-                                         -keys -sync-store
-                                         -migratable -migrate -handle-foreign-key
-                                         -close -get-lock -sync
-                                         -read-header -read-meta -read-value -read-binary
-                                         -write-header -write-meta -write-value -write-binary
-                                         PBackingLock -release
-                                         PMultiWriteBackingStore -multi-write-blobs -multi-delete-blobs
-                                         PMultiReadBackingStore -multi-read-blobs
-                                         PReadMissSafe store-key-not-found?
-                                         default-version
-                                         parse-header create-header header-size]]
-   [konserve.utils  #?@(:clj [:refer [async+sync *default-sync-translation*]]
-                        :cljs [:refer [*default-sync-translation*] :refer-macros [async+sync]])]
+   [konserve.impl.storage-layout :as layout :refer [-streaming-binary-write? -atomic-move -create-store -store-exists?
+                                                    PBackingOpen -open-store
+                                                    -copy -create-blob -delete-blob -blob-exists?
+                                                    -keys -sync-store
+                                                    -migratable -migrate -handle-foreign-key
+                                                    -close -get-lock -sync
+                                                    -read-header -read-meta -read-value -read-binary
+                                                    -write-header -write-meta -write-value -write-binary
+                                                    PBackingLock -release
+                                                    PMultiWriteBackingStore -multi-write-blobs -multi-delete-blobs
+                                                    PMultiReadBackingStore -multi-read-blobs
+                                                    PReadMissSafe store-key-not-found?
+                                                    default-version
+                                                    parse-header create-header header-size]]
+   [konserve.utils  #?@(:clj [:refer [async+sync with-backing-io *default-sync-translation*]]
+                        :cljs [:refer [*default-sync-translation*] :refer-macros [async+sync with-backing-io]])]
    [superv.async :refer [go-try- <?-]]
    [replikativ.logging :as log])
   #?(:clj
@@ -380,8 +381,7 @@
             (metrics/finish! config operation :io t0 e)
             (throw e))))))))
 
-(defn delete-blob
-  "Remove the key's blob from the backing store — timed as `:delete`."
+(defn- delete-blob-timed
   [backing env]
   (let [t0 (metrics/start)]
     (if-not t0
@@ -396,6 +396,11 @@
           (catch #?(:clj Throwable :cljs :default) e
             (metrics/finish! (:config env) :delete :io t0 e)
             (throw e))))))))
+
+(defn delete-blob
+  "Remove the key's blob from the backing store — timed as `:delete`."
+  [backing env]
+  (with-backing-io [env backing] (delete-blob-timed backing env)))
 
 (def ^:const max-lock-attempts 100)
 
@@ -423,7 +428,10 @@
    were serialized. The sidecar is never renamed, so it is a stable thing to lock.
 
    It therefore PERSISTS after the write, and must be recognised as konserve's own
-   bookkeeping wherever store keys are enumerated. See `internal-artifact?`."
+   bookkeeping wherever store keys are enumerated. See `internal-artifact?`.
+
+   The IndexedDB backing reuses the suffix for its fence-token record (see
+   `konserve.indexeddb`), which takes no lock but is bookkeeping all the same."
   ".cas")
 
 (defn internal-artifact?
@@ -444,32 +452,80 @@
       (ends-with? store-key ".backup")
       (ends-with? store-key cas-lock-suffix)))
 
+(def ^:private vanished-old
+  "What a fenced write reads when a self-fencing backing lost the key between
+   the existence probe and the read. Told apart from an ordinary `[nil nil]` by
+   identity, so `check-fenced!` can judge the key absent."
+  [nil nil])
+
+(declare check-revision!)
+
+(defn- check-fenced!
+  "The revision check of a fenced write (`expected` non-nil); nothing otherwise.
+   Outside the write's go block, which is at the JVM's method size limit."
+  [key expected exists? old]
+  (when (some? expected)
+    (check-revision! key expected
+                     (and exists? (not (identical? old vanished-old)))
+                     (first old))))
+
+(defn valid-revision?
+  "Is `r` a revision a conditional write can match? What konserve mints: a
+   non-blank string (see `konserve.utils/meta-update`). Anything else stored
+   under `:revision` — nil, `false`, the `absent` sentinel, a number, a blank
+   string, put there by a metadata fn before konserve reserved the field or by
+   a write below the public API — is not a token, and must never compare equal."
+  [r]
+  (and (string? r) (not (blank? r))))
+
 (defn check-revision!
   "Throw unless the stored revision is the one the caller derived its value from.
 
-   `old-meta` is nil when the key does not exist. The comparison is `=` on an
-   OPAQUE token: for this backing it is an integer counter kept in the metadata,
-   for others it can be whatever their storage gives (an S3 ETag, a row version).
-   Callers must treat it as opaque and pass back what they read.
+   `exists?` is whether the key exists, `old-meta` its metadata. The two are
+   separate questions: an existing key can carry nil metadata, or a `:revision`
+   that is not a token, and neither may be mistaken for a missing key.
 
-   A key never written since revisions were introduced has no `:revision`, so it
-   reads as nil and a caller that read nil and passes nil back still matches."
-  [key expected old-meta]
-  (when (and (some? old-meta) (not (contains? old-meta :revision)))
-    ;; Written before revisions existed. There is no token to compare, so there
-    ;; is no way to tell whether it changed — and answering "unchanged" would let
-    ;; the caller overwrite a value it never saw. Refuse; one unconditional write
-    ;; gives the key a revision and it is fenceable from then on.
-    (throw (ex-info "This value predates revisions, so a conditional write cannot be evaluated against it. Write it once unconditionally to give it a revision."
-                    {:type :konserve/revision-unavailable
-                     :key  key})))
-  (let [actual (if (nil? old-meta) absent (:revision old-meta))]
-    (when-not (= expected actual)
-      (throw (ex-info "Conditional write rejected: the stored revision is not the one this value was derived from."
-                      {:type     :konserve/revision-mismatch
-                       :key      key
-                       :expected expected
-                       :actual   actual})))))
+   - `absent` is decided by EXISTENCE alone: it matches a missing key and is
+     rejected on an existing one, whatever that key's metadata says. Deciding it
+     from the stored revision let a key whose metadata held the `absent` sentinel
+     (or none) pass a create-if-absent, and be overwritten.
+   - Any other token needs the key to exist with a valid revision (see
+     `valid-revision?`) equal to it. An existing key without one — written
+     before revisions existed, or with a malformed one — is
+     `:konserve/revision-unavailable`: there is nothing to compare, and answering
+     \"unchanged\" would let the caller overwrite a value it never saw. One
+     unconditional write mints a revision.
+
+   The comparison is `=` on an OPAQUE token. Callers must treat it as opaque and
+   pass back what they read.
+
+   The 3-arity takes existence from `old-meta`, for callers that have only the
+   metadata; it cannot tell an existing key with nil metadata from a missing one."
+  ([key expected old-meta]
+   (check-revision! key expected (some? old-meta) old-meta))
+  ([key expected exists? old-meta]
+   (let [stored (:revision old-meta)
+         mismatch (fn [actual]
+                    (ex-info "Conditional write rejected: the stored revision is not the one this value was derived from."
+                             {:type     :konserve/revision-mismatch
+                              :key      key
+                              :expected expected
+                              :actual   actual}))]
+     (cond
+       (= absent expected)
+       (when exists?
+         (throw (mismatch (if (valid-revision? stored) stored ::present))))
+
+       (not exists?)
+       (throw (mismatch absent))
+
+       (not (valid-revision? stored))
+       (throw (ex-info "This value has no usable revision, so a conditional write cannot be evaluated against it. Write it once unconditionally to give it a revision."
+                       {:type :konserve/revision-unavailable
+                        :key  key}))
+
+       (not= expected stored)
+       (throw (mismatch stored))))))
 
 (defn- release-held-lock!
   "Release the lock in `held` (an atom) once; later calls are no-ops.
@@ -526,8 +582,18 @@
                                :store-key store-key}))
               (recur (inc i))))))))))
 
-(defn io-operation
-  "Read/Write blob. For better understanding use the flow-chart of konserve."
+(defn- skip-target-blob?
+  "A staged write to a key already probed absent opens only its staging blob.
+   Creating the target here would expose an empty key if staging fails."
+  [env target-exists? exists-under-lock? attempt]
+  (if (some? (:expected-revision env))
+    (not exists-under-lock?)
+    (and (#{:write-edn :write-binary} (:operation env))
+         (not (get-in env [:config :in-place?]))
+         (zero? attempt)
+         (false? target-exists?))))
+
+(defn- run-io-operation
   [{:keys [backing]} serializers read-handlers write-handlers
    {:keys [key-vec operation default-serializer sync? config expected-revision] :as env}]
   (async+sync
@@ -540,7 +606,17 @@
           ;; `:overwrite? true` for any top-level key, which is exactly the shape
           ;; a fenced pointer write has.
           overwrite?    (and (:overwrite? env) (nil? expected-revision))
-          env           (assoc env :overwrite? overwrite?)
+          ;; `:fence-cell` is ONE fenced write's scratch space, for a backing
+          ;; that evaluates the precondition itself (`PSelfConditionalWrite`) in
+          ;; two steps: its read of the old value records what it observed (a
+          ;; backing-level token), and its `-sync` makes the write conditional on
+          ;; that observation still holding. The read and the write go through
+          ;; different blob handles, so the observation needs a carrier scoped to
+          ;; this operation — a store-wide one keyed by the key is shared by
+          ;; concurrent operations on the same handle, and one of them can then
+          ;; fence on what ANOTHER operation read. Unused by every other backing.
+          env           (cond-> (assoc env :overwrite? overwrite?)
+                          expected-revision (assoc :fence-cell (atom nil)))
           store-key     (key->store-key key)
           _             (when (and (#{:read-binary :write-binary} operation)
                                    (refuse-plaintext-binary?
@@ -748,7 +824,7 @@
                           ;; either — a competing create can land between it and the
                           ;; lock, and trusting it would let a create-if-absent see
                           ;; ::absent and overwrite the other create.
-                          (let [exists-under-lock? (when expected-revision
+                          (let [exists-under-lock? (when (some? expected-revision)
                                                      (<?- (-blob-exists? backing store-key env)))
                                 ;; NOTHING TO READ MEANS NOTHING TO CREATE. A fenced
                                 ;; write to a key that does not exist either fails its
@@ -772,7 +848,7 @@
                                 ;;
                                 ;; Not creating it retires the ghost, the cleanup, and
                                 ;; the race in the cleanup together.
-                                skip-blob? (and expected-revision (not exists-under-lock?))
+                                skip-blob? (skip-target-blob? env store-key-exists? exists-under-lock? attempt)
                                 blob (when-not skip-blob?
                                        (<?- (-create-blob backing store-key env)))
                                 ;; In an atom, not a plain binding: the target is
@@ -798,9 +874,23 @@
                                           ;; A FENCED write decides from the existence
                                           ;; probe taken UNDER the lock, not from the
                                           ;; pre-lock one.
-                                              expected-revision
+                                          ;; A backing that fences ITSELF takes no lock
+                                          ;; here, so the key can be deleted between
+                                          ;; that probe and this read: the key is then
+                                          ;; absent, and the check below must say so as
+                                          ;; a mismatch rather than leak the miss. Only
+                                          ;; there — under konserve's lock the key cannot
+                                          ;; vanish, and a miss would be a real fault —
+                                          ;; and only the backing's own not-found signal,
+                                          ;; which decoding never raises.
+                                              (some? expected-revision)
                                               (if exists-under-lock?
-                                                (<?- (read-blob blob read-handlers serializers env))
+                                                (try (<?- (read-blob blob read-handlers serializers env))
+                                                     (catch #?(:clj Exception :cljs js/Error) e
+                                                       (if (and (store-key-not-found? e)
+                                                                (satisfies? protocols/PSelfConditionalWrite backing))
+                                                         vanished-old
+                                                         (throw e))))
                                                 [nil nil])
                                           ;; full overwrite never needs the old value
                                               overwrite? [nil nil]
@@ -814,8 +904,9 @@
                                               (or store-key-exists? (pos? attempt))
                                               (<?- (read-blob blob read-handlers serializers env))
                                               :else [nil nil])]
-                                    (when expected-revision
-                                      (check-revision! key expected-revision (first old)))
+                                    ;; `some?`, never truthiness: a falsy token that
+                                    ;; skipped this check would be an unconditional write.
+                                    (check-fenced! key expected-revision exists-under-lock? old)
                                     ;; RENAME MODE: hand the target back BEFORE `update-blob`
                                     ;; moves `.new` over it. Everything the target was
                                     ;; opened for is done — `old` is read, the revision
@@ -879,15 +970,25 @@
         ;; sentinel; everyone else keeps getting nil as before.
         (:not-found env))))))
 
-(defn list-keys
-  "Return all keys in the store."
+(def ^:private multi-delete-chunk
+  "Keys per atomic multi-delete when one serves a non-atomic batch delete:
+   within every backing's transaction limit (DynamoDB: 100 items)."
+  100)
+
+(defn io-operation
+  "Read/Write blob. For better understanding use the flow-chart of konserve."
+  [store serializers read-handlers write-handlers env]
+  (with-backing-io [env (:backing store)]
+    (run-io-operation store serializers read-handlers write-handlers env)))
+
+(defn- list-key-metadata
+  "The logical key metadata of `store-keys`, physical keys of the backing."
   [{:keys [backing]}
-   serializers read-handlers write-handlers {:keys [sync? config] :as env}]
+   serializers read-handlers write-handlers {:keys [sync? config] :as env} store-keys]
   (async+sync
    sync? *default-sync-translation*
    (go-try-
-    (let [serializer (get serializers (:default-serializer env))
-          store-keys (<?- (-keys backing env))]
+    (let [serializer (get serializers (:default-serializer env))]
       (loop [keys  #{}
              [store-key & store-keys] store-keys]
         (if store-key
@@ -922,6 +1023,15 @@
             (let [additional-keys (<?- (-handle-foreign-key backing store-key serializer read-handlers write-handlers env))]
               (recur (into keys additional-keys) store-keys)))
           keys))))))
+
+(defn list-keys
+  "Return all keys in the store."
+  [{:keys [backing] :as store} serializers read-handlers write-handlers env]
+  (with-backing-io [env backing]
+    (async+sync (:sync? env) *default-sync-translation*
+                (go-try-
+                 (let [keys (<?- (-keys backing env))]
+                   (<?- (list-key-metadata store serializers read-handlers write-handlers env keys)))))))
 
 (defn prepare-multi-assoc
   "Prepares multiple key-value pairs for writing to the backing store.
@@ -993,13 +1103,14 @@
                          read-handlers write-handlers buffer-size locks config write-hooks]
   PEDNKeyValueStore
   (-exists? [_ key env]
-    (async+sync
-     (:sync? env) *default-sync-translation*
-     (go-try-
-      (let [store-key (key->store-key key)]
-        (or (<?- (-blob-exists? backing store-key env))
-            (<?- (-migratable backing key store-key env))
-            false)))))
+    (with-backing-io [env backing]
+      (async+sync
+       (:sync? env) *default-sync-translation*
+       (go-try-
+        (let [store-key (key->store-key key)]
+          (or (<?- (-blob-exists? backing store-key env))
+              (<?- (-migratable backing key store-key env))
+              false))))))
   (-get-in [this key-vec not-found opts]
     (let [{:keys [sync? with-revision?]} opts]
       (async+sync
@@ -1151,6 +1262,23 @@
   (-assoc-serializers [this serializers]
     (assoc this :serializers serializers))
 
+  PEncodingSupport
+  (-supported-compressors [_] (available-compressors))
+  (-assoc-compressor [this type]
+    (let [type (or type :none)]
+      (when-not (contains? (available-compressors) type)
+        (throw (ex-info (str "konserve: compressor " (pr-str type)
+                             " is not available here. Available: "
+                             (pr-str (vec (sort (available-compressors)))) ".")
+                        {:type :konserve/unsupported-compressor
+                         :compressor type})))
+      (let [c (when-not (= :none type) {:type type})]
+        (assoc this
+               :compressor (get-compressor type)
+               :config (-> config
+                           (assoc :compressor c)
+                           (assoc-in [:encoding :compressor] c))))))
+
   PKeyIterable
   (-keys [this opts]
     (let [{:keys [sync?]} opts]
@@ -1165,6 +1293,67 @@
                   :sync? sync?
                   :buffer-size buffer-size
                   :msg {:type :read-all-keys-error}})))
+
+  protocols/PBatchDelete
+  (-supports-batch-delete? [_]
+    ;; Rename-mode backings may own backup/staging blobs as well. A raw batch
+    ;; must not bypass their recovery/locking discipline.
+    (and (:in-place? config)
+         (or (satisfies? layout/PBatchDeleteBackingStore backing)
+             (satisfies? PMultiWriteBackingStore backing))))
+  (-batch-delete [_ keys opts]
+    (with-backing-io [opts backing]
+      (async+sync (:sync? opts) *default-sync-translation*
+                  (go-try-
+                   (let [;; Logical keys can share a physical key (\a and "a" hash
+                         ;; alike); the physical key's outcome is every one of theirs.
+                         physical->logical (group-by key->store-key keys)
+                         store-keys (vec (clojure.core/keys physical->logical))
+                         env (assoc opts :config config)
+                         result (if (satisfies? layout/PBatchDeleteBackingStore backing)
+                                  (<?- (layout/-batch-delete-blobs backing store-keys env))
+                                  ;; A backing with atomic multi-key deletes serves a
+                                  ;; non-atomic batch, in chunks its transactions accept
+                                  ;; (DynamoDB takes at most 100 items); a failed chunk
+                                  ;; is reported, the others still run.
+                                  (loop [[chunk & more] (partition-all multi-delete-chunk store-keys)
+                                         acc {:deleted #{} :failed {}}]
+                                    (if-not chunk
+                                      acc
+                                      (recur more
+                                             (try
+                                               (<?- (-multi-delete-blobs backing (vec chunk) env))
+                                               (update acc :deleted into chunk)
+                                               (catch #?(:clj Exception :cljs js/Error) e
+                                                 (update acc :failed into (map (fn [k] [k e])) chunk)))))))
+                         _ (when-not (and (set? (:deleted result)) (map? (:failed result))
+                                          (= (set (clojure.core/keys physical->logical))
+                                             (into (:deleted result) (clojure.core/keys (:failed result))))
+                                          (not-any? #(contains? (:failed result) %) (:deleted result)))
+                             (throw (ex-info "Backing batch deletion result is incomplete or malformed."
+                                             {:type :konserve/batch-delete-invalid-result})))]
+                     {:deleted (into #{} (mapcat physical->logical) (:deleted result))
+                      :failed (into {} (mapcat (fn [[k e]] (map (fn [l] [l e]) (physical->logical k))))
+                                    (:failed result))})))))
+
+  protocols/PKeyPage
+  (-supports-key-pages? [_] (satisfies? layout/PKeyPageBackingStore backing))
+  (-key-page [this cursor opts]
+    (with-backing-io [opts backing]
+      (async+sync (:sync? opts) *default-sync-translation*
+                  (go-try-
+                   (let [env (merge opts {:operation :read-meta :default-serializer default-serializer
+                                          :version version :compressor compressor :encryptor encryptor
+                                          :config config :buffer-size buffer-size
+                                          :msg {:type :read-key-page-error}})
+                         page (<?- (layout/-key-page-blobs backing cursor env))
+                         _ (when (or (not (map? page)) (not (sequential? (:keys page)))
+                                     (> (count (:keys page)) (:limit opts 1000))
+                                     (and (:cursor page) (= cursor (:cursor page))))
+                             (throw (ex-info "Backing metadata page is malformed or stalled."
+                                             {:type :konserve/key-page-invalid-result})))]
+                     {:keys (vec (<?- (list-key-metadata this serializers read-handlers write-handlers env (:keys page))))
+                      :cursor (:cursor page)})))))
 
   PConditionalWrite
   (-conditional-write-domain [_]

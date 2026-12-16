@@ -1,42 +1,70 @@
 {:paths ["src" "target/classes" "resources"]
  :deps/prep-lib {:ensure "target/classes" :alias :build :fn javac}
- :deps {org.clojure/clojure {:mvn/version "1.11.1"}
+ ;; Jolt only: compressor byte 2 binds the system libzstd through jolt.ffi
+ ;; (src/konserve/compressor/zstd.jolt). Optional, so konserve loads on a host
+ ;; without it and byte 2 throws a typed :konserve/unsupported-compressor
+ ;; when used. On macOS the Homebrew and MacPorts paths come first, then the
+ ;; versioned name.
+ :jolt/native [{:name "zstd" :optional true
+                :darwin ["/opt/homebrew/opt/zstd/lib/libzstd.1.dylib"
+                         "/usr/local/opt/zstd/lib/libzstd.1.dylib"
+                         "/opt/local/lib/libzstd.1.dylib"
+                         "libzstd.1.dylib"]
+                :linux ["libzstd.so.1" "libzstd.so"]
+                :windows ["libzstd.dll" "zstd.dll"]}]
+ :deps {org.clojure/clojure {:mvn/version "1.12.7"}
         org.clojure/data.fressian {:mvn/version "1.0.0"} ;; for filestore
         mvxcvi/clj-cbor {:mvn/version "1.1.1"} ;; legacy: serializer byte 2, JVM-only
-        org.replikativ/boring {:mvn/version "0.1.27"} ;; serializer byte 3, portable; in-place edit API + container-type path dispatch
+        org.replikativ/boring {:mvn/version "0.1.42"} ;; serializer byte 3, portable; in-place edit API + container-type path dispatch
         ;; 0.3.71: incognito.transit's write handler no longer resolves its two
         ;; super calls reflectively (incognito#23). We ship that namespace even
         ;; though serializers.cljc only uses fressian and edn, and konserve is
         ;; compiled into datahike's `dthk` native image, where a reflective call
         ;; works only if it was registered at build time.
-        org.replikativ/incognito {:mvn/version "0.3.71"}
-        org.replikativ/hasch {:mvn/version "0.4.100"}
-        org.replikativ/superv.async {:mvn/version "0.3.54"}
+        ;; incognito, hasch, superv.async and geheimnis no longer declare the
+        ;; ClojureScript compiler (~25 MB with Closure) at run time from these
+        ;; releases on.
+        org.replikativ/incognito {:mvn/version "0.3.80"}
+        org.replikativ/hasch {:mvn/version "0.4.105"}
+        org.replikativ/superv.async {:mvn/version "0.3.57"}
         ;; Includes the synchronous JVM AEAD APIs used by :aes-gcm.
-        org.replikativ/geheimnis {:mvn/version "0.2.40"}
-        org.lz4/lz4-java {:mvn/version "1.8.0"}
+        org.replikativ/geheimnis {:mvn/version "0.2.41"}
+        ;; at.yawk.lz4 is where lz4-java is maintained now (same net.jpountz
+        ;; packages); org.lz4 1.8.0 has CVE-2025-12183 and CVE-2025-66566 and
+        ;; 1.8.1 is only a relocation POM.
+        at.yawk.lz4/lz4-java {:mvn/version "1.15.0"}
+        ;; compressor byte 2: pure Java, no native binaries
+        org.replikativ/zstd-java {:mvn/version "0.1.16"}
         org.replikativ/logging {:mvn/version "0.1.3"}
-        ;; cljs
-        com.github.pkpkpk/cljs-node-io {:mvn/version "2.0.339"}
-        com.github.pkpkpk/fress {:mvn/version "0.4.317"}
-        org.clojars.mmb90/cljs-cache {:mvn/version "0.1.4"}}
+        ;; ClojureScript-only libraries. They stay runtime dependencies: a
+        ;; dependency list serves every runtime, and an alias never reaches a
+        ;; consumer, so a cljs consumer gets them from here without listing
+        ;; them. On the JVM they are a few KB of .cljs files nothing loads. Only
+        ;; the ClojureScript compiler, which each declares at run time, is
+        ;; excluded; the exclusion is written into konserve's pom, so it holds
+        ;; for every consumer, and every cljs build brings its own compiler.
+        ;; fress: fressian on ClojureScript (konserve's default serializer).
+        com.github.pkpkpk/fress {:mvn/version "0.4.317"
+                                 :exclusions [org.clojure/clojurescript]}
+        ;; cljs-node-io: the Node file store.
+        com.github.pkpkpk/cljs-node-io {:mvn/version "2.0.339"
+                                        :exclusions [org.clojure/clojurescript]}
+        ;; cljs.cache for konserve.cache. This is the maintained release of the
+        ;; namespace (datahike uses it); org.clojars.mmb90/cljs-cache 0.1.4,
+        ;; used before, put a Boot test runner and core.async 0.2 on the
+        ;; classpath, and the two jars carry the same namespace.
+        com.github.pkpkpk/cljs-cache {:mvn/version "1.0.21"
+                                      :exclusions [org.clojure/clojurescript]}}
  :aliases {;; End-to-end vertical check: PSS index nodes through the boring
            ;; serializer. Not a library dependency.
            :pss {:extra-paths ["test" "test-pss"]
                  :extra-deps {org.replikativ/persistent-sorted-set {:local/root "../persistent-sorted-set"}}}
-           ;; zstd (compressor byte 2) is an OPTIONAL dependency -- it ships
-           ;; native binaries for every platform and konserve should not put
-           ;; that in every user's graph for a compressor most will not select.
-           ;; konserve.compressor resolves it reflectively and degrades to a
-           ;; typed error when absent. Present here so the tests exercise it.
-           :zstd {:extra-deps {com.github.luben/zstd-jni {:mvn/version "1.5.6-8"}}}
-
            :dev {:extra-deps {criterium/criterium {:mvn/version "0.4.6"}
                               metasoarous/oz {:mvn/version "2.0.0-alpha5"}
                               org.clojure/tools.cli {:mvn/version "1.0.214"}}
                  :extra-paths ["benchmark/src" "test"]}
            :cljs {:extra-deps {org.clojure/clojurescript {:mvn/version "1.12.145"}
-                               thheller/shadow-cljs {:mvn/version "3.4.11"}}
+                               thheller/shadow-cljs {:mvn/version "3.5.15"}}
                   :extra-paths ["test"]}
            :clojurific {:extra-paths ["test" "test-clojurific"]
                         :extra-deps {com.whimsical/clojurific {:mvn/version "0.12.16"}}
@@ -55,21 +83,21 @@
                   :extra-deps {io.github.cognitect-labs/test-runner
                                {:git/tag "v0.5.1" :git/sha "dfb30dd"}
                                ;; Jimfs - Google's in-memory NIO filesystem for testing
-                               com.google.jimfs/jimfs {:mvn/version "1.3.0"}}
+                               com.google.jimfs/jimfs {:mvn/version "1.3.2"}}
                   :main-opts ["-m" "cognitect.test-runner"]
                   :exec-fn cognitect.test-runner.api/test}
-           :build  {:deps {io.github.clojure/tools.build          {:mvn/version "0.9.3"}
-                           slipset/deps-deploy                    {:mvn/version "0.2.0"}
+           :build  {:deps {io.github.clojure/tools.build          {:mvn/version "0.10.14"}
+                           slipset/deps-deploy                    {:mvn/version "0.2.5"}
                            io.github.borkdude/gh-release-artifact {:git/sha "b946558225a7839f6a0f644834e838e190dc2262"}
                            babashka/babashka.curl                 {:mvn/version "0.1.2"}
-                           babashka/fs                            {:mvn/version "0.3.17"}
-                           cheshire/cheshire                      {:mvn/version "5.11.0"}}
+                           babashka/fs                            {:mvn/version "0.5.34"}
+                           cheshire/cheshire                      {:mvn/version "6.2.1"}}
                     :ns-default build}
            :format {:extra-deps {cljfmt/cljfmt {:mvn/version "0.9.2"}}
                     :main-opts ["-m" "cljfmt.main" "check"]}
            :ffix {:extra-deps {cljfmt/cljfmt {:mvn/version "0.9.2"}}
                   :main-opts ["-m" "cljfmt.main" "fix"]}
-           :lint {:replace-deps {clj-kondo/clj-kondo {:mvn/version "2023.10.20"}}
+           :lint {:replace-deps {clj-kondo/clj-kondo {:mvn/version "2026.12.01"}}
                   :main-opts ["-m" "clj-kondo.main" "--lint" "src"]}
-           :outdated {:extra-deps {com.github.liquidz/antq {:mvn/version "2.2.983"}}
+           :outdated {:extra-deps {com.github.liquidz/antq {:mvn/version "2.11.1276"}}
                       :main-opts ["-m" "antq.core"]}}}

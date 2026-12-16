@@ -1,5 +1,6 @@
 (ns konserve.protocols
-  (:require [clojure.walk])
+  (:require [clojure.walk]
+            [konserve.secret :as secret])
   #?(:cljs (:refer-clojure :exclude [-dissoc])))
 
 (defprotocol PEDNKeyValueStore
@@ -36,6 +37,20 @@
      All operations must succeed or all must fail (all-or-nothing semantics).
      Returns a map of keys to results (typically true for each key)."))
 
+(defprotocol PBatchDelete
+  "Optional non-atomic batch deletion. This does not imply multi-key writes.
+   Results explicitly account for every requested key; transport errors throw."
+  (-supports-batch-delete? [this])
+  (-batch-delete [this keys opts]
+    "Return {:deleted #{logical-keys} :failed {logical-key diagnostic}}."))
+
+(defprotocol PKeyPage
+  "Optional bounded metadata enumeration. A nil cursor starts a scan; a nil
+   returned cursor ends it. Pages are not a transactional snapshot."
+  (-supports-key-pages? [this])
+  (-key-page [this cursor opts]
+    "Return {:keys [key-metadata ...] :cursor next-cursor-or-nil}."))
+
 (defprotocol PBinaryKeyValueStore
   "Allows binary data byte array storage."
   (-bget [this key locked-cb opts] "Calls locked-cb with a platform specific binary representation inside the lock, e.g. wrapped InputStream on the JVM and Blob in JavaScript. You need to properly close/dispose the object when you are done!")
@@ -43,6 +58,19 @@
 
 (defprotocol PAssocSerializers
   (-assoc-serializers [this serializers] "Assoc serializers onto this store."))
+
+(defprotocol PEncodingSupport
+  "Which compressors a store applies to what it writes, asked of the connected
+  store rather than of its backend name. Every backend built on `DefaultStore`
+  answers through it, so backends declare nothing; one that bypasses
+  `DefaultStore` and does not implement this is unknown, and callers must not
+  assume it compresses."
+  (-supported-compressors [this]
+    "The set of compressor types this store can write on this platform,
+    `:none` included.")
+  (-assoc-compressor [this type]
+    "This store, writing new values with compressor `type` (`:none` for none).
+    Values already written keep theirs: the compressor is recorded per value."))
 
 (defprotocol PKeyIterable
   "Allows lazy iteration of keys in this store."
@@ -131,7 +159,9 @@
                  OS advisory lock; node filestore: an O_EXCL lockfile, which a
                  crashed writer leaves behind where the kernel would have
                  released an advisory one. NOT across NFS or any network
-                 filesystem, where advisory locks are unreliable)
+                 filesystem, where advisory locks are unreliable;
+                 IndexedDB: a readwrite transaction, across every tab and
+                 worker of the origin — the only writers that can reach it)
        :global   atomic against every writer anywhere          (S3: If-Match)
 
      A DOMAIN rather than a boolean because the API is uniform and the guarantee is
@@ -152,6 +182,18 @@
      that HAS one takes it. A key gets one the first time a conditional write or
      a revision-bearing read touches it; keys that are never fenced pay only an
      existence probe.
+
+     WHEN THE CALLER'S FUNCTION RUNS. A lock-based claim (memory, the
+     filestores) holds its exclusion from the read of the old value through the
+     write, so a conflict is always found before `update-in`'s `up-fn` runs. A
+     self-fenced claim is OPTIMISTIC: konserve compares the revision it read, runs
+     `up-fn`, and the storage layer evaluates the condition again as the value is
+     written (IndexedDB's readwrite transaction, S3's If-Match). A writer landing
+     between those two is caught there, after `up-fn` ran. The write is refused
+     and nothing is stored, but `up-fn` has executed — which is why callers must
+     keep it free of side effects. Providing the stronger promise would mean
+     holding exclusion across the caller's computation, which none of these
+     storage layers can do without a lock konserve would have to add.
 
      WHO IS EXCLUDED, and the limit that is not konserve's to fix. Conditional
      writes are optimistic concurrency control, so they order writers that
@@ -243,9 +285,13 @@
   #{:access-key :secret-access-key :aws-secret-access-key
     :secret :secret-key :private-key
     :password :passphrase
-    :token :session-token :credentials
+    :token :session-token :credentials :credential
     :api-key
-    :jdbcUrl :jdbc-url :connection-uri})
+    :jdbcUrl :jdbc-url :connection-uri
+    ;; Azure Blob Storage: the connection string carries the account key;
+    ;; an account key, SAS token or service principal secret can also stand
+    ;; alone.
+    :connection-string :account-key :sas-token :client-secret})
 
 (defn strip-credentials
   "`config` with every credential key removed, AT EVERY DEPTH.
@@ -266,7 +312,8 @@
    (fn [x]
      (if (map? x)
        (cond-> (apply dissoc x credential-keys)
-         (map? (:encryptor x)) (update :encryptor dissoc :key))
+         (map? (:encryptor x)) (update :encryptor dissoc :key)
+         (or (secret/credential? (:uri x)) (secret/uri-userinfo? (:uri x))) (dissoc :uri))
        x))
    config))
 

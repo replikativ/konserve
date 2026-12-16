@@ -7,21 +7,14 @@
   blob it produced, and compares the result to the Clojure value. A change to
   the header layout, the compressor id, or the serializer id breaks it here.
 
-  Skips -- loudly -- when python3, cbor2/zstandard, or zstd-jni are missing,
-  so a contributor without them is not blocked. `bin/run-unittests` runs the
-  suite twice, once with zstd-jni and once without, so the pass that matters
-  here is the one that has it."
+  Skips -- loudly -- when python3 or cbor2/zstandard are missing, so a
+  contributor without them is not blocked."
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.java.io :as io]
             [clojure.java.shell :refer [sh]]
             [clojure.string :as str]
             [konserve.core :as k]
             [konserve.filestore :refer [connect-fs-store delete-store]]))
-
-(def ^:private zstd?
-  "com.github.luben/zstd-jni is optional; `bin/run-unittests` supplies it on
-  the second pass. Without it there is no zstd blob to hand the reader."
-  (try (Class/forName "com.github.luben.zstd.Zstd") true (catch Throwable _ false)))
 
 (defn- python-ready? []
   (try (zero? (:exit (sh "python3" "-c" "import cbor2, zstandard")))
@@ -34,10 +27,8 @@
        first))
 
 (deftest python-reads-a-konserve-blob
-  (if-not (and zstd? (python-ready?))
-    (println (str "  SKIPPED konserve.interop-python-test — "
-                  (if zstd? "pip install cbor2 zstandard"
-                      "run with -M:zstd:test")))
+  (if-not (python-ready?)
+    (println "  SKIPPED konserve.interop-python-test — pip install cbor2 zstandard")
     (let [dir (str (System/getProperty "java.io.tmpdir") "/konserve-interop-python")
           value {:title "kabel"
                  :tags #{:cbor :zstd}
