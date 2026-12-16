@@ -44,6 +44,20 @@ jobs:
               exit 1
             fi
             echo "No reflective calls in konserve sources."
+      - run:
+          name: load every namespace with the newest trove
+          # A go block compiles to one JVM method, limited to 64KB of bytecode,
+          # and every log call in it expands inline. Konserve resolves trove
+          # 1.1.0 itself, but consumers (datahike, through konserve-redis'
+          # carmine) resolve 1.2.0, whose larger expansion pushed
+          # run-io-operation over the limit: `Method code too large!` on
+          # (require 'konserve.core). Load everything the way they do.
+          command: |
+            NSES=$(find src -name '*.clj' -o -name '*.cljc' \
+                     | sed 's|^src/||; s|\.cljc\?$||; s|/|.|g; s|_|-|g' \
+                     | sort -u | sed "s/^/'/" | tr '\n' ' ')
+            clojure -Sdeps '{:deps {com.taoensso/trove {:mvn/version "1.2.0"}}}' \
+              -M -e "(doseq [n [$NSES]] (require n))(println :loaded)"
 
 workflows:
   build-test-and-deploy:

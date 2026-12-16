@@ -67,6 +67,13 @@ All notable, user-visible changes to konserve are documented here.
   choosing a compressor for new data can choose zstd there too.
 
 ### Fixed
+- **`konserve.core` loads with trove 1.2.0.** Since 0.9.421 it failed to load
+  on the JVM with `Method code too large!` when trove 1.2.0 was on the
+  classpath, as it is through konserve-redis (carmine 3.8.0) or konserve-sync:
+  the read/write path was one go block, which compiles to one JVM method, and
+  trove 1.2.0's log calls expand to enough more code to take it past 64KB. Its
+  read-first branch and its locked attempt are now functions of their own; the
+  largest of the three is about 49KB. CI loads every namespace with trove 1.2.0.
 - **`:revision` is system-managed.** A metadata fn passed to the 5-arity
   `update-in` or `assoc-in` can no longer set the stored `:revision`: konserve
   puts the freshly minted one back after the fn runs. A fn that carried an old

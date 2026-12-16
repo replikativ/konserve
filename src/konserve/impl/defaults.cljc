@@ -593,7 +593,280 @@
          (zero? attempt)
          (false? target-exists?))))
 
+(defn- read-first-op
+  "The read-first branch of `run-io-operation`: a read on a `PReadMissSafe`
+   backing, with no existence probe, an absent key coming back as the caller's
+   `:not-found`. A function of its own, and so a go block of its own: see
+   `run-io-operation`."
+  [backing serializers read-handlers
+   {:keys [key-vec sync? config store-key] :as env}
+   {:keys [lock-based-fencing? revision-bearing?]}]
+  (let [key (first key-vec)]
+    (async+sync
+     sync? *default-sync-translation*
+     (go-try-
+      (let [cas-store-key (str store-key cas-lock-suffix)
+            cas-blob (when (and lock-based-fencing? revision-bearing?)
+                       (<?- (-create-blob backing cas-store-key env)))]
+        ;; Keep each acquisition INSIDE the try that releases the preceding
+        ;; resource. A failure opening or locking the value blob must not strand
+        ;; the sidecar's JVM-wide FileLock; one leaked revision read otherwise
+        ;; wedges every later read and write of this key until the JVM exits.
+        (try
+          (let [cas-lock (when cas-blob
+                           (log/trace :konserve/acquiring-cas-lock {:key key})
+                           (<?- (get-lock cas-blob (first key-vec) env)))]
+            (try
+              (let [blob (<?- (-create-blob backing store-key env))]
+                (try
+                  (let [lock (when (:lock-blob? config)
+                               (log/trace :konserve/acquiring-blob-lock {:key key :blob (str blob)})
+                               (<?- (get-lock blob (first key-vec) env)))]
+                    (try
+                      (<?- (read-blob blob read-handlers serializers env))
+                      (catch #?(:clj Exception :cljs js/Error) e
+                        (if (store-key-not-found? e) (:not-found env) (throw e)))
+                      (finally
+                        (when lock
+                          (log/trace :konserve/releasing-blob-lock
+                                     {:key (first key-vec) :blob (str blob)})
+                          (<?- (-release lock env))))))
+                  (finally
+                    (<?- (-close blob env)))))
+              (finally
+                (when cas-lock (<?- (-release cas-lock env))))))
+          (finally
+            (when cas-blob (<?- (-close cas-blob env))))))))))
+
+(defn- locked-io-attempt
+  "One attempt of `run-io-operation`'s locked read or write: the sidecar and
+   value-blob locks, the old value, the revision check and the write. The retry
+   loop around it stays in `run-io-operation`. A function of its own, and so a
+   go block of its own: see `run-io-operation`."
+  [backing serializers serializer read-handlers write-handlers
+   {:keys [key-vec sync? config store-key expected-revision] :as env}
+   {:keys [overwrite? write-op? skip-write-probe? store-key-exists?
+           lock-based-fencing? revision-bearing?]}
+   attempt]
+  (let [key (first key-vec)]
+    (async+sync
+     sync? *default-sync-translation*
+     (go-try-
+      (let [;; A FENCED write serializes on a SIDECAR whose inode never
+            ;; moves, acquired BEFORE the blob is even opened.
+            ;;
+            ;; The blob lock alone cannot do this. It is held on an
+            ;; INODE, and a non-in-place write replaces the file by
+            ;; rename — so a writer that opened the blob, waited for the
+            ;; lock, and found the file renamed underneath it holds a
+            ;; lock on an orphan and reads stale metadata. Its compare
+            ;; then passes against content that already changed.
+            ;; Reproduced exactly that way from two JVMs: both writers
+            ;; fenced on one revision, both succeeded, the first write
+            ;; was lost.
+            ;;
+            ;; Writing IN PLACE would also keep the inode stable, and
+            ;; was tried — but it gives up the atomic rename, and a torn
+            ;; write to a mutable POINTER is a corrupt database. That is
+            ;; a worse failure than the race, so the pointer keeps its
+            ;; rename and the exclusion moves to a file that has none.
+            ;;
+            ;; One extra object per FENCED key, not per key: fencing is
+            ;; for mutable pointers (a branch head), of which there are
+            ;; a handful, not for the content-addressed values that make
+            ;; up the bulk of a store.
+            cas-store-key (str store-key cas-lock-suffix)
+            ;; WHO TAKES THE SIDECAR. Every write to a FENCEABLE key,
+            ;; not merely every fenced write — otherwise the lock
+            ;; excludes the wrong set of writers and the guarantee is
+            ;; not what `:machine` says.
+            ;;
+            ;; An unconditional write renames a NEW inode over this
+            ;; key. A fenced write that opened the old inode before
+            ;; taking its lock then holds a lock on a DETACHED file,
+            ;; reads the pre-write value through it, compares the
+            ;; revision against that, PASSES, and renames its own
+            ;; result over the top. The fence does not merely fail to
+            ;; exclude the other writer: it grants a false pass and
+            ;; loses their committed value. (S3 does not have this
+            ;; problem — If-Match is evaluated by S3 at write time, so
+            ;; an intervening unconditional PUT correctly REJECTS the
+            ;; fenced write. Without this the filestore would be
+            ;; strictly weaker than S3 under the same API.)
+            ;;
+            ;; A key is fenceable once a sidecar exists for it, and
+            ;; only fenced writes and revision-bearing reads create
+            ;; one. So the cost stays where the original design put
+            ;; it: mutable pointers, of which a store has a handful,
+            ;; pay an extra file; the content-addressed values that
+            ;; make up the bulk of a store pay one `exists?` probe
+            ;; (~1us against a ~200us write) and no extra file at all.
+            ;;
+            ;; RESIDUAL, and it is worth stating: the FIRST fenced
+            ;; write to a key can still race an unconditional one,
+            ;; because that probe misses until the sidecar exists. It
+            ;; is self-healing — once created, the hole is closed for
+            ;; that key forever — and revision-bearing reads create it
+            ;; too, so a reader that fences (datahike re-reads the
+            ;; branch head before every commit) closes it before its
+            ;; first write.
+            cas-blob (when (and lock-based-fencing?
+                                (or (some? expected-revision)
+                                    revision-bearing?
+                                    (<?- (-blob-exists? backing cas-store-key env))))
+                       (<?- (-create-blob backing cas-store-key env)))]
+        ;; THREE NESTED try/finally, one per thing acquired, because a
+        ;; `let` binding that throws skips every `finally` written
+        ;; below it. The sidecar used to be taken up here and released
+        ;; in the innermost `finally`, so anything that threw in
+        ;; between — an IOException opening the value blob, the
+        ;; existence probe, `get-lock` giving up after ~1s of
+        ;; contention — leaked a `FileLock`. That lock is held by the
+        ;; OS on behalf of the whole JVM, so ONE transient error made
+        ;; the key unreadable and unwritable for every process on the
+        ;; machine until this one exited. Reads take the sidecar too,
+        ;; so a branch head would simply stop responding.
+        (try
+          (let [cas-lock (when cas-blob
+                           (log/trace :konserve/acquiring-cas-lock {:key key})
+                           (<?- (get-lock cas-blob (first key-vec) env)))]
+            (try
+              ;; Probed HERE, under the cas lock, because `-create-blob`
+              ;; creates the file: after it, "does this key exist" can no
+              ;; longer be asked. The pre-lock probe is not evidence
+              ;; either — a competing create can land between it and the
+              ;; lock, and trusting it would let a create-if-absent see
+              ;; ::absent and overwrite the other create.
+              (let [exists-under-lock? (when (some? expected-revision)
+                                         (<?- (-blob-exists? backing store-key env)))
+                    ;; NOTHING TO READ MEANS NOTHING TO CREATE. A fenced
+                    ;; write to a key that does not exist either fails its
+                    ;; check (no revision to match) or is a create, and
+                    ;; `update-blob` makes its own blob either way — so
+                    ;; opening this one would only produce an empty file
+                    ;; we might never write.
+                    ;;
+                    ;; That empty file was the "ghost", and the cleanup
+                    ;; written to remove it deleted BY PATH: on a backing
+                    ;; that takes no sidecar (every `:global` one, where
+                    ;; `lock-based-fencing?` is false) it ran unlocked and
+                    ;; unlinked whatever was at the path — which is the
+                    ;; winner's value in an ordinary create-if-absent
+                    ;; race. Reproduced against MinIO: 10 of 10 keys, one
+                    ;; peer told its fenced write SUCCEEDED and the key
+                    ;; then missing. Worse on S3 than on a filestore,
+                    ;; because there `-create-blob` writes nothing
+                    ;; remotely, so there was never a ghost to collect and
+                    ;; the delete was pure destruction.
+                    ;;
+                    ;; Not creating it retires the ghost, the cleanup, and
+                    ;; the race in the cleanup together.
+                    skip-blob? (skip-target-blob? env store-key-exists? exists-under-lock? attempt)
+                    blob (when-not skip-blob?
+                           (<?- (-create-blob backing store-key env)))
+                    ;; In an atom, not a plain binding: the target is
+                    ;; handed back EARLY in rename mode (below), and
+                    ;; the `finally` must then find nothing to close.
+                    held-blob (atom blob)]
+                ;; The value blob gets the same treatment as the
+                ;; sidecar, one level down, and for the same reason: it
+                ;; was opened in a `let` binding and closed in a
+                ;; `finally` below the lock acquisition, so a `get-lock`
+                ;; that threw — about a second of contention is enough —
+                ;; leaked the handle. Measured one file descriptor per
+                ;; failed attempt, which is a slow EMFILE for a process
+                ;; that retries. Fixing this at the sidecar and not here
+                ;; was an incomplete fix, not a different bug.
+                (try
+                  (let [lock (when (and blob (:lock-blob? config))
+                               (log/trace :konserve/acquiring-blob-lock {:key key :blob (str blob)})
+                               (<?- (get-lock blob (first key-vec) env)))
+                        held-lock (atom lock)]
+                    (try
+                      (let [old (cond
+                              ;; A FENCED write decides from the existence
+                              ;; probe taken UNDER the lock, not from the
+                              ;; pre-lock one.
+                              ;; A backing that fences ITSELF takes no lock
+                              ;; here, so the key can be deleted between
+                              ;; that probe and this read: the key is then
+                              ;; absent, and the check below must say so as
+                              ;; a mismatch rather than leak the miss. Only
+                              ;; there — under konserve's lock the key cannot
+                              ;; vanish, and a miss would be a real fault —
+                              ;; and only the backing's own not-found signal,
+                              ;; which decoding never raises.
+                                  (some? expected-revision)
+                                  (if exists-under-lock?
+                                    (try (<?- (read-blob blob read-handlers serializers env))
+                                         (catch #?(:clj Exception :cljs js/Error) e
+                                           (if (and (store-key-not-found? e)
+                                                    (satisfies? protocols/PSelfConditionalWrite backing))
+                                             vanished-old
+                                             (throw e))))
+                                    [nil nil])
+                              ;; full overwrite never needs the old value
+                                  overwrite? [nil nil]
+                              ;; miss-safe non-overwrite write: no probe was done, so
+                              ;; read-first and treat an absent key as a fresh write.
+                                  skip-write-probe?
+                                  (try (<?- (read-blob blob read-handlers serializers env))
+                                       (catch #?(:clj Exception :cljs js/Error) e
+                                         (if (store-key-not-found? e) [nil nil] (throw e))))
+                              ;; probe said the key exists (or this is a retry): read old
+                                  (or store-key-exists? (pos? attempt))
+                                  (<?- (read-blob blob read-handlers serializers env))
+                                  :else [nil nil])]
+                        ;; `some?`, never truthiness: a falsy token that
+                        ;; skipped this check would be an unconditional write.
+                        (check-fenced! key expected-revision exists-under-lock? old)
+                        ;; RENAME MODE: hand the target back BEFORE `update-blob`
+                        ;; moves `.new` over it. Everything the target was
+                        ;; opened for is done — `old` is read, the revision
+                        ;; checked. Holding it across the move is what made
+                        ;; the write fail on Windows, which refuses to replace
+                        ;; a file that has any open handle (POSIX renames
+                        ;; underneath one). And the lock released here never
+                        ;; guarded the move: it lives on the inode the rename
+                        ;; detaches — see `cas-lock-suffix` — which is why the
+                        ;; sidecar exists for the writes that need serializing,
+                        ;; and that sidecar's lock stays held. In-place mode
+                        ;; edits this very file and keeps both.
+                        (when (and write-op? (not (:in-place? config)))
+                          (<?- (release-held-lock! held-lock (first key-vec) env))
+                          (<?- (close-held-blob! held-blob env)))
+                        (if write-op?
+                      ;; The meta is computed ONCE and the same value is both
+                      ;; written and reported. Calling the meta-fn a second time
+                      ;; to learn the revision was correct only while the
+                      ;; revision was a counter derived from `old`; a minted
+                      ;; token differs on every call, so the caller was handed a
+                      ;; revision that had never been stored — and every chained
+                      ;; fenced write then failed against a head nobody else had
+                      ;; touched. Measured 60/60 wrong before this.
+                          (let [new-meta (when (:with-revision? env)
+                                           ((:up-fn-meta env) (first old)))
+                                env      (cond-> env new-meta (assoc :up-fn-meta (constantly new-meta)))
+                                res      (<?- (update-blob backing store-key serializer write-handlers env old))]
+                            (if new-meta
+                              [res (:revision new-meta)]
+                              res))
+                          old))
+                      (finally
+                        (<?- (release-held-lock! held-lock (first key-vec) env)))))
+                  (finally
+                    (<?- (close-held-blob! held-blob env)))))
+              (finally
+                (when cas-lock (<?- (-release cas-lock env))))))
+          (finally
+            (when cas-blob (<?- (-close cas-blob env))))))))))
+
 (defn- run-io-operation
+  "Reads or writes one key. Its read-first branch and the body of its locked
+   attempt are `read-first-op` and `locked-io-attempt`: a go block compiles to
+   ONE JVM method, which may not exceed 64KB of bytecode, and with all three
+   inline this one did once the logging macros grew (trove 1.2.0), so
+   `konserve.core` failed to load with `Method code too large!`."
   [{:keys [backing]} serializers read-handlers write-handlers
    {:keys [key-vec operation default-serializer sync? config expected-revision] :as env}]
   (async+sync
@@ -698,38 +971,9 @@
         ;; each commit (datahike re-reads the branch head) has the sidecar in
         ;; place before it ever issues a conditional write, so unconditional
         ;; writers are excluded from that point on.
-        (let [cas-store-key (str store-key cas-lock-suffix)
-              cas-blob (when (and lock-based-fencing? revision-bearing?)
-                         (<?- (-create-blob backing cas-store-key env)))]
-          ;; Keep each acquisition INSIDE the try that releases the preceding
-          ;; resource. A failure opening or locking the value blob must not strand
-          ;; the sidecar's JVM-wide FileLock; one leaked revision read otherwise
-          ;; wedges every later read and write of this key until the JVM exits.
-          (try
-            (let [cas-lock (when cas-blob
-                             (log/trace :konserve/acquiring-cas-lock {:key key})
-                             (<?- (get-lock cas-blob (first key-vec) env)))]
-              (try
-                (let [blob (<?- (-create-blob backing store-key env))]
-                  (try
-                    (let [lock (when (:lock-blob? config)
-                                 (log/trace :konserve/acquiring-blob-lock {:key key :blob (str blob)})
-                                 (<?- (get-lock blob (first key-vec) env)))]
-                      (try
-                        (<?- (read-blob blob read-handlers serializers env))
-                        (catch #?(:clj Exception :cljs js/Error) e
-                          (if (store-key-not-found? e) (:not-found env) (throw e)))
-                        (finally
-                          (when lock
-                            (log/trace :konserve/releasing-blob-lock
-                                       {:key (first key-vec) :blob (str blob)})
-                            (<?- (-release lock env))))))
-                    (finally
-                      (<?- (-close blob env)))))
-                (finally
-                  (when cas-lock (<?- (-release cas-lock env))))))
-            (finally
-              (when cas-blob (<?- (-close cas-blob env))))))
+        (<?- (read-first-op backing serializers read-handlers env
+                            {:lock-based-fencing? lock-based-fencing?
+                             :revision-bearing? revision-bearing?}))
 
         (and (not store-key-exists?) migration-key)
         (<?- (-migrate backing migration-key key-vec serializer read-handlers write-handlers env))
@@ -739,214 +983,14 @@
         (loop [attempt 0]
           (let [result
                 (try
-                  (let [;; A FENCED write serializes on a SIDECAR whose inode never
-                        ;; moves, acquired BEFORE the blob is even opened.
-                        ;;
-                        ;; The blob lock alone cannot do this. It is held on an
-                        ;; INODE, and a non-in-place write replaces the file by
-                        ;; rename — so a writer that opened the blob, waited for the
-                        ;; lock, and found the file renamed underneath it holds a
-                        ;; lock on an orphan and reads stale metadata. Its compare
-                        ;; then passes against content that already changed.
-                        ;; Reproduced exactly that way from two JVMs: both writers
-                        ;; fenced on one revision, both succeeded, the first write
-                        ;; was lost.
-                        ;;
-                        ;; Writing IN PLACE would also keep the inode stable, and
-                        ;; was tried — but it gives up the atomic rename, and a torn
-                        ;; write to a mutable POINTER is a corrupt database. That is
-                        ;; a worse failure than the race, so the pointer keeps its
-                        ;; rename and the exclusion moves to a file that has none.
-                        ;;
-                        ;; One extra object per FENCED key, not per key: fencing is
-                        ;; for mutable pointers (a branch head), of which there are
-                        ;; a handful, not for the content-addressed values that make
-                        ;; up the bulk of a store.
-                        cas-store-key (str store-key cas-lock-suffix)
-                        ;; WHO TAKES THE SIDECAR. Every write to a FENCEABLE key,
-                        ;; not merely every fenced write — otherwise the lock
-                        ;; excludes the wrong set of writers and the guarantee is
-                        ;; not what `:machine` says.
-                        ;;
-                        ;; An unconditional write renames a NEW inode over this
-                        ;; key. A fenced write that opened the old inode before
-                        ;; taking its lock then holds a lock on a DETACHED file,
-                        ;; reads the pre-write value through it, compares the
-                        ;; revision against that, PASSES, and renames its own
-                        ;; result over the top. The fence does not merely fail to
-                        ;; exclude the other writer: it grants a false pass and
-                        ;; loses their committed value. (S3 does not have this
-                        ;; problem — If-Match is evaluated by S3 at write time, so
-                        ;; an intervening unconditional PUT correctly REJECTS the
-                        ;; fenced write. Without this the filestore would be
-                        ;; strictly weaker than S3 under the same API.)
-                        ;;
-                        ;; A key is fenceable once a sidecar exists for it, and
-                        ;; only fenced writes and revision-bearing reads create
-                        ;; one. So the cost stays where the original design put
-                        ;; it: mutable pointers, of which a store has a handful,
-                        ;; pay an extra file; the content-addressed values that
-                        ;; make up the bulk of a store pay one `exists?` probe
-                        ;; (~1us against a ~200us write) and no extra file at all.
-                        ;;
-                        ;; RESIDUAL, and it is worth stating: the FIRST fenced
-                        ;; write to a key can still race an unconditional one,
-                        ;; because that probe misses until the sidecar exists. It
-                        ;; is self-healing — once created, the hole is closed for
-                        ;; that key forever — and revision-bearing reads create it
-                        ;; too, so a reader that fences (datahike re-reads the
-                        ;; branch head before every commit) closes it before its
-                        ;; first write.
-                        cas-blob (when (and lock-based-fencing?
-                                            (or (some? expected-revision)
-                                                revision-bearing?
-                                                (<?- (-blob-exists? backing cas-store-key env))))
-                                   (<?- (-create-blob backing cas-store-key env)))]
-                    ;; THREE NESTED try/finally, one per thing acquired, because a
-                    ;; `let` binding that throws skips every `finally` written
-                    ;; below it. The sidecar used to be taken up here and released
-                    ;; in the innermost `finally`, so anything that threw in
-                    ;; between — an IOException opening the value blob, the
-                    ;; existence probe, `get-lock` giving up after ~1s of
-                    ;; contention — leaked a `FileLock`. That lock is held by the
-                    ;; OS on behalf of the whole JVM, so ONE transient error made
-                    ;; the key unreadable and unwritable for every process on the
-                    ;; machine until this one exited. Reads take the sidecar too,
-                    ;; so a branch head would simply stop responding.
-                    (try
-                      (let [cas-lock (when cas-blob
-                                       (log/trace :konserve/acquiring-cas-lock {:key key})
-                                       (<?- (get-lock cas-blob (first key-vec) env)))]
-                        (try
-                          ;; Probed HERE, under the cas lock, because `-create-blob`
-                          ;; creates the file: after it, "does this key exist" can no
-                          ;; longer be asked. The pre-lock probe is not evidence
-                          ;; either — a competing create can land between it and the
-                          ;; lock, and trusting it would let a create-if-absent see
-                          ;; ::absent and overwrite the other create.
-                          (let [exists-under-lock? (when (some? expected-revision)
-                                                     (<?- (-blob-exists? backing store-key env)))
-                                ;; NOTHING TO READ MEANS NOTHING TO CREATE. A fenced
-                                ;; write to a key that does not exist either fails its
-                                ;; check (no revision to match) or is a create, and
-                                ;; `update-blob` makes its own blob either way — so
-                                ;; opening this one would only produce an empty file
-                                ;; we might never write.
-                                ;;
-                                ;; That empty file was the "ghost", and the cleanup
-                                ;; written to remove it deleted BY PATH: on a backing
-                                ;; that takes no sidecar (every `:global` one, where
-                                ;; `lock-based-fencing?` is false) it ran unlocked and
-                                ;; unlinked whatever was at the path — which is the
-                                ;; winner's value in an ordinary create-if-absent
-                                ;; race. Reproduced against MinIO: 10 of 10 keys, one
-                                ;; peer told its fenced write SUCCEEDED and the key
-                                ;; then missing. Worse on S3 than on a filestore,
-                                ;; because there `-create-blob` writes nothing
-                                ;; remotely, so there was never a ghost to collect and
-                                ;; the delete was pure destruction.
-                                ;;
-                                ;; Not creating it retires the ghost, the cleanup, and
-                                ;; the race in the cleanup together.
-                                skip-blob? (skip-target-blob? env store-key-exists? exists-under-lock? attempt)
-                                blob (when-not skip-blob?
-                                       (<?- (-create-blob backing store-key env)))
-                                ;; In an atom, not a plain binding: the target is
-                                ;; handed back EARLY in rename mode (below), and
-                                ;; the `finally` must then find nothing to close.
-                                held-blob (atom blob)]
-                            ;; The value blob gets the same treatment as the
-                            ;; sidecar, one level down, and for the same reason: it
-                            ;; was opened in a `let` binding and closed in a
-                            ;; `finally` below the lock acquisition, so a `get-lock`
-                            ;; that threw — about a second of contention is enough —
-                            ;; leaked the handle. Measured one file descriptor per
-                            ;; failed attempt, which is a slow EMFILE for a process
-                            ;; that retries. Fixing this at the sidecar and not here
-                            ;; was an incomplete fix, not a different bug.
-                            (try
-                              (let [lock (when (and blob (:lock-blob? config))
-                                           (log/trace :konserve/acquiring-blob-lock {:key key :blob (str blob)})
-                                           (<?- (get-lock blob (first key-vec) env)))
-                                    held-lock (atom lock)]
-                                (try
-                                  (let [old (cond
-                                          ;; A FENCED write decides from the existence
-                                          ;; probe taken UNDER the lock, not from the
-                                          ;; pre-lock one.
-                                          ;; A backing that fences ITSELF takes no lock
-                                          ;; here, so the key can be deleted between
-                                          ;; that probe and this read: the key is then
-                                          ;; absent, and the check below must say so as
-                                          ;; a mismatch rather than leak the miss. Only
-                                          ;; there — under konserve's lock the key cannot
-                                          ;; vanish, and a miss would be a real fault —
-                                          ;; and only the backing's own not-found signal,
-                                          ;; which decoding never raises.
-                                              (some? expected-revision)
-                                              (if exists-under-lock?
-                                                (try (<?- (read-blob blob read-handlers serializers env))
-                                                     (catch #?(:clj Exception :cljs js/Error) e
-                                                       (if (and (store-key-not-found? e)
-                                                                (satisfies? protocols/PSelfConditionalWrite backing))
-                                                         vanished-old
-                                                         (throw e))))
-                                                [nil nil])
-                                          ;; full overwrite never needs the old value
-                                              overwrite? [nil nil]
-                                          ;; miss-safe non-overwrite write: no probe was done, so
-                                          ;; read-first and treat an absent key as a fresh write.
-                                              skip-write-probe?
-                                              (try (<?- (read-blob blob read-handlers serializers env))
-                                                   (catch #?(:clj Exception :cljs js/Error) e
-                                                     (if (store-key-not-found? e) [nil nil] (throw e))))
-                                          ;; probe said the key exists (or this is a retry): read old
-                                              (or store-key-exists? (pos? attempt))
-                                              (<?- (read-blob blob read-handlers serializers env))
-                                              :else [nil nil])]
-                                    ;; `some?`, never truthiness: a falsy token that
-                                    ;; skipped this check would be an unconditional write.
-                                    (check-fenced! key expected-revision exists-under-lock? old)
-                                    ;; RENAME MODE: hand the target back BEFORE `update-blob`
-                                    ;; moves `.new` over it. Everything the target was
-                                    ;; opened for is done — `old` is read, the revision
-                                    ;; checked. Holding it across the move is what made
-                                    ;; the write fail on Windows, which refuses to replace
-                                    ;; a file that has any open handle (POSIX renames
-                                    ;; underneath one). And the lock released here never
-                                    ;; guarded the move: it lives on the inode the rename
-                                    ;; detaches — see `cas-lock-suffix` — which is why the
-                                    ;; sidecar exists for the writes that need serializing,
-                                    ;; and that sidecar's lock stays held. In-place mode
-                                    ;; edits this very file and keeps both.
-                                    (when (and write-op? (not (:in-place? config)))
-                                      (<?- (release-held-lock! held-lock (first key-vec) env))
-                                      (<?- (close-held-blob! held-blob env)))
-                                    (if write-op?
-                                  ;; The meta is computed ONCE and the same value is both
-                                  ;; written and reported. Calling the meta-fn a second time
-                                  ;; to learn the revision was correct only while the
-                                  ;; revision was a counter derived from `old`; a minted
-                                  ;; token differs on every call, so the caller was handed a
-                                  ;; revision that had never been stored — and every chained
-                                  ;; fenced write then failed against a head nobody else had
-                                  ;; touched. Measured 60/60 wrong before this.
-                                      (let [new-meta (when (:with-revision? env)
-                                                       ((:up-fn-meta env) (first old)))
-                                            env      (cond-> env new-meta (assoc :up-fn-meta (constantly new-meta)))
-                                            res      (<?- (update-blob backing store-key serializer write-handlers env old))]
-                                        (if new-meta
-                                          [res (:revision new-meta)]
-                                          res))
-                                      old))
-                                  (finally
-                                    (<?- (release-held-lock! held-lock (first key-vec) env)))))
-                              (finally
-                                (<?- (close-held-blob! held-blob env)))))
-                          (finally
-                            (when cas-lock (<?- (-release cas-lock env))))))
-                      (finally
-                        (when cas-blob (<?- (-close cas-blob env))))))
+                  (<?- (locked-io-attempt backing serializers serializer read-handlers write-handlers env
+                                          {:overwrite? overwrite?
+                                           :write-op? write-op?
+                                           :skip-write-probe? skip-write-probe?
+                                           :store-key-exists? store-key-exists?
+                                           :lock-based-fencing? lock-based-fencing?
+                                           :revision-bearing? revision-bearing?}
+                                          attempt))
                   (catch #?(:clj Exception :cljs js/Error) e
                     ;; DELIBERATELY not retried: `:konserve/revision-mismatch`.
                     ;; That conflict belongs to the CALLER — retrying would re-run
