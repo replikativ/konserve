@@ -96,6 +96,7 @@
                                              [_ prev-val] (get old fkey)]
                                          (when (some? expected-revision)
                                            (kd/check-revision! fkey expected-revision
+                                                               (contains? old fkey)
                                                                (first (get old fkey))))
                                          (let [next-state
                                                (update old fkey

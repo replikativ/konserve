@@ -58,6 +58,13 @@ All notable, user-visible changes to konserve are documented here.
   `get`/`get-in` with `:with-revision? true` now throw
   `:konserve/with-revision-unsupported` there, as `revision` already did,
   instead of handing back a token no write on that store can honour.
+- **Create-if-absent is decided by whether the key exists.** An
+  `:expected-revision` of `absent` used to be compared with the stored
+  `:revision`, so a key whose metadata held the absent sentinel (possible
+  through a metadata fn before `:revision` was system-managed), or no metadata,
+  passed as missing and was overwritten. A stored `:revision` that is not a
+  minted token (absent, `false`, `nil`, blank, not a string) now never matches:
+  a token expectation against it is `:konserve/revision-unavailable`.
 
 ### Added
 - **Ask a store which compressors it writes, and switch the one it writes new

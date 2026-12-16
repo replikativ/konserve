@@ -2,6 +2,7 @@
   (:require [clojure.core.async :refer [#?(:clj <!!) <! go]]
             [konserve.core :as k]
             [konserve.impl.defaults]
+            [konserve.protocols :as p]
             [konserve.utils :as utils]
             #?(:cljs [cljs.test :refer [is testing]])
             #?(:clj [clojure.test :refer [are is testing]])))
@@ -40,16 +41,24 @@
                 rejected? (fn [f]
                             (let [r (try (<!! (f)) (catch #?(:clj Exception :cljs js/Error) e e))]
                               (= :konserve/revision-mismatch
-                                 (:type (ex-data r)))))]]
+                                 (:type (ex-data r)))))
+                ;; The `:type` of the refusal, thrown or delivered. Asserting the
+                ;; exact type, not just "an error": a refusal for the wrong reason
+                ;; (a mismatch where the token itself was invalid) passes "an
+                ;; error" and hides that the check it was meant to hit is gone.
+                error-type (fn [f]
+                             (:type (ex-data (try (<!! (f))
+                                                  (catch #?(:clj Exception :cljs js/Error) e e)))))
+                arm (if (:sync? opts) "sync" "async")]]
     (if-not (k/conditional-write? store)
       (testing "a store without the capability REFUSES, it does not ignore"
-        (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
-                     (<!! (k/assoc store k* {:v 1} (assoc opts :expected-revision :anything)))))
+        (is (= :konserve/conditional-write-unsupported
+               (error-type #(k/assoc store k* {:v 1} (assoc opts :expected-revision :anything)))))
         (testing "and that includes revision-bearing reads: no token without a fence"
-          (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
-                       (<!! (k/get store k* nil (assoc opts :with-revision? true)))))
-          (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
-                       (<!! (k/get-in store [k*] nil (assoc opts :with-revision? true)))))))
+          (is (= :konserve/with-revision-unsupported
+                 (error-type #(k/get store k* nil (assoc opts :with-revision? true)))))
+          (is (= :konserve/with-revision-unsupported
+                 (error-type #(k/get-in store [k*] nil (assoc opts :with-revision? true)))))))
       (testing "conditional writes"
         (testing "create-if-absent succeeds on a missing key"
           (<!! (k/assoc store k* {:v 1} (assoc opts :expected-revision k/absent)))
@@ -136,13 +145,15 @@
         ;; down would have read it as "unconditional" and overwritten the key.
         (testing ":expected-revision false is refused and writes nothing"
           (let [ghost (keyword (str "cas-false-" (if (:sync? opts) "sync" "async")))]
-            (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
-                         (<!! (k/assoc store k* {:v :false} (assoc opts :expected-revision false)))))
-            (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
-                         (<!! (k/update-in store [k*] (constantly {:v :false})
-                                           (assoc opts :expected-revision false)))))
-            (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
-                         (<!! (k/assoc store ghost {:v :false} (assoc opts :expected-revision false)))))
+            (is (= :konserve/invalid-expected-revision
+                   (error-type #(k/assoc store k* {:v :false} (assoc opts :expected-revision false)))))
+            (is (= :konserve/invalid-expected-revision
+                   (error-type #(k/update-in store [k*] (constantly {:v :false})
+                                             (assoc opts :expected-revision false)))))
+            (is (= :konserve/invalid-expected-revision
+                   (error-type #(k/assoc store ghost {:v :false} (assoc opts :expected-revision false)))))
+            (is (= :konserve/invalid-expected-revision
+                   (error-type #(k/assoc store ghost {:v :nil} (assoc opts :expected-revision nil)))))
             (is (= {:v 3} (<!! (k/get store k* nil opts))) "the existing key is untouched")
             (is (false? (<!! (k/exists? store ghost opts))) "and the missing one stays missing")))
 
@@ -161,7 +172,45 @@
             (is (= {:v :meta-u} (<!! (k/get store k* nil opts))) "the fenced writes wrote nothing"))
           (testing "while the rest of what the fn returns is kept"
             (<!! (k/assoc-in store [k*] {:v 3} #(assoc % :custom 42) opts))
-            (is (= 42 (:custom (<!! (k/get-meta store k* nil opts)))))))
+            (is (= 42 (:custom (<!! (k/get-meta store k* nil opts))))))
+          (testing "and a 5-arity write reports the revision it STORED, which chains"
+            (let [[[_ v1] rev1] (<!! (k/assoc-in store [k*] {:v :m1} #(assoc % :revision "forged")
+                                                 (assoc opts :with-revision? true)))]
+              (is (= {:v :m1} v1))
+              (is (not= "forged" rev1))
+              (is (= rev1 (<!! (k/revision store k* opts))) "assoc-in reports the stored revision")
+              (let [[[_ v2] rev2] (<!! (k/update-in store [k*] #(assoc % :v :m2) #(assoc % :revision rev1)
+                                                    (assoc opts :expected-revision rev1 :with-revision? true)))]
+                (is (= {:v :m2} v2))
+                (is (= rev2 (<!! (k/revision store k* opts))) "update-in reports the stored revision")
+                (is (not= rev1 rev2))
+                (is (= {:v 3} (second (<!! (k/assoc store k* {:v 3} (assoc opts :expected-revision rev2)))))
+                    "a conditional write chained on the reported token lands")))))
+
+        ;; A STORED `:revision` THAT IS NOT A TOKEN. Metadata fns could set the
+        ;; field before konserve reserved it, so stores hold such keys. Written
+        ;; here below the public API, as they were then. `absent` must be judged
+        ;; by existence, never by the stored value: a key whose metadata held the
+        ;; sentinel used to pass a create-if-absent and be overwritten.
+        (testing "a stored :revision that is not a token never matches"
+          (doseq [[i bad] (map-indexed vector [{:revision k/absent} {:revision false} {:revision nil}
+                                               {:revision ""} {:revision 42} {} ::no-metadata])]
+            (let [bk   (keyword (str "cas-bad-" i "-" arm))
+                  meta (when (map? bad) (assoc bad :key bk :type :edn))]
+              (<!! (p/-assoc-in store [bk] (constantly meta) {:v :kept} opts))
+              (is (= :konserve/revision-mismatch
+                     (error-type #(k/assoc store bk {:v :lost} (assoc opts :expected-revision k/absent))))
+                  (str "create-if-absent on an existing key with metadata " (pr-str meta)))
+              (is (= :konserve/revision-unavailable
+                     (error-type #(k/assoc store bk {:v :lost} (assoc opts :expected-revision "a-token"))))
+                  (str "a token against metadata " (pr-str meta)))
+              (let [stored (:revision meta)]
+                (when (and (some? stored) (not (false? stored)) (not= k/absent stored))
+                  (is (= :konserve/revision-unavailable
+                         (error-type #(k/assoc store bk {:v :lost} (assoc opts :expected-revision stored))))
+                      (str "not even against itself: " (pr-str stored)))))
+              (is (= {:v :kept} (<!! (k/get store bk nil opts))) "and nothing was written")
+              (<!! (k/dissoc store bk opts)))))
 
         (testing "multi-assoc refuses to be made conditional"
           (when (utils/multi-key-capable? store)
@@ -466,6 +515,53 @@
              (<!! (k/dissoc store :hook-bin opts))
              (<!! (k/dissoc store :hook-after-remove opts))))))))
 
+(defn- async-revision-hygiene
+  "Part of `async-conditional-write-compliance-test`, split out only because one
+   `go` block holding all of it exceeds the JVM's method size limit. Expects
+   `:cas-async` to hold `{:v 4}` and leaves it so. See the sync arm for the why
+   of each rule: a metadata fn cannot carry `:revision`, a 5-arity write reports
+   the revision it stored, and a stored `:revision` that is not a token never
+   matches."
+  [store rejected? settle refused-as?]
+  (go
+    (let [r-old (<! (k/revision store :cas-async))]
+      (<! (k/assoc-in store [:cas-async] {:v :meta-a} #(assoc % :revision r-old) {:sync? false}))
+      (is (not= r-old (<! (k/revision store :cas-async))) "assoc-in mints its own revision")
+      (is (rejected? (<! (k/assoc store :cas-async {:v :stale} {:expected-revision r-old}))))
+      (let [r1 (<! (k/revision store :cas-async))]
+        (<! (k/update-in store [:cas-async] #(assoc % :v :meta-u) #(assoc % :revision r1) {:sync? false}))
+        (is (not= r1 (<! (k/revision store :cas-async))) "update-in mints its own revision")
+        (is (rejected? (<! (k/assoc store :cas-async {:v :stale} {:expected-revision r1})))))
+      (is (= {:v :meta-u} (<! (k/get store :cas-async nil)))))
+    (<! (k/assoc-in store [:cas-async] {:v 4} #(assoc % :custom 42) {:sync? false}))
+    (is (= 42 (:custom (<! (k/get-meta store :cas-async nil)))) "other metadata is kept")
+    (let [[[_ v1] rev1] (<! (k/assoc-in store [:cas-async] {:v :m1} #(assoc % :revision "forged")
+                                        {:sync? false :with-revision? true}))]
+      (is (= {:v :m1} v1))
+      (is (not= "forged" rev1))
+      (is (= rev1 (<! (k/revision store :cas-async))) "assoc-in reports the stored revision")
+      (let [[[_ v2] rev2] (<! (k/update-in store [:cas-async] #(assoc % :v :m2) #(assoc % :revision rev1)
+                                           {:sync? false :expected-revision rev1 :with-revision? true}))]
+        (is (= {:v :m2} v2))
+        (is (= rev2 (<! (k/revision store :cas-async))) "update-in reports the stored revision")
+        (is (not= rev1 rev2))
+        (is (= {:v 4} (second (<! (k/assoc store :cas-async {:v 4} {:expected-revision rev2}))))
+            "a conditional write chained on the reported token lands")))
+    ;; See the sync arm: a stored `:revision` that is not a token never matches.
+    (doseq [[i bad] (map-indexed vector [{:revision k/absent} {:revision false} {:revision nil}
+                                         {:revision ""} {:revision 42} {} ::no-metadata])]
+      (let [bk   (keyword (str "cas-async-bad-" i))
+            meta (when (map? bad) (assoc bad :key bk :type :edn))]
+        (<! (p/-assoc-in store [bk] (constantly meta) {:v :kept} {:sync? false}))
+        (is (refused-as? :konserve/revision-mismatch
+                         (<! (settle #(k/assoc store bk {:v :lost} {:expected-revision k/absent}))))
+            (str "create-if-absent on an existing key with metadata " (pr-str meta)))
+        (is (refused-as? :konserve/revision-unavailable
+                         (<! (settle #(k/assoc store bk {:v :lost} {:expected-revision "a-token"}))))
+            (str "a token against metadata " (pr-str meta)))
+        (is (= {:v :kept} (<! (k/get store bk nil))) "and nothing was written")
+        (<! (k/dissoc store bk))))))
+
 (defn async-conditional-write-compliance-test
   "The `:expected-revision` contract for ASYNC-ONLY backends. Returns a channel.
 
@@ -485,19 +581,22 @@
           ;; Some refusals are thrown before a channel exists (konserve checks
           ;; the options up front), others arrive on it; take either as a value.
           settle (fn [f] (go (try (<! (f)) (catch #?(:clj Throwable :cljs :default) e e))))
-          refused? (fn [v] (some? (ex-data v)))]
+          refused-as? (fn [type v] (= type (:type (ex-data v))))]
       (if-not (k/conditional-write? store)
         (testing "a store without the capability REFUSES, it does not ignore"
           ;; Async failures arrive as a VALUE on the channel rather than thrown,
           ;; so this asserts on what was delivered. `(is (thrown? ...))` around a
           ;; take cannot pass here — the sync suite asserted exactly that once and
           ;; failed 3 of its own assertions the first time anyone ran it.
-          (is (refused? (<! (settle #(k/assoc store :cas-async {:v 1}
-                                              {:expected-revision :anything}))))
+          (is (refused-as? :konserve/conditional-write-unsupported
+                           (<! (settle #(k/assoc store :cas-async {:v 1}
+                                                 {:expected-revision :anything}))))
               "an unsupported :expected-revision must come back as an error")
-          (is (refused? (<! (settle #(k/get store :cas-async nil {:with-revision? true}))))
+          (is (refused-as? :konserve/with-revision-unsupported
+                           (<! (settle #(k/get store :cas-async nil {:with-revision? true}))))
               "and so must a revision-bearing read")
-          (is (refused? (<! (settle #(k/get-in store [:cas-async] nil {:with-revision? true}))))))
+          (is (refused-as? :konserve/with-revision-unsupported
+                           (<! (settle #(k/get-in store [:cas-async] nil {:with-revision? true}))))))
         (testing "conditional writes"
           (is (not (rejected? (<! (k/assoc store :cas-async {:v 1}
                                            {:expected-revision k/absent}))))
@@ -539,23 +638,18 @@
                 "the reported revision must be the one that was stored"))
 
           ;; See the sync arm on `false` and on metadata fns and `:revision`.
-          (is (refused? (<! (settle #(k/assoc store :cas-async {:v :false} {:expected-revision false})))))
-          (is (refused? (<! (settle #(k/update-in store [:cas-async] (constantly {:v :false})
-                                                  {:expected-revision false})))))
-          (is (refused? (<! (settle #(k/assoc store :cas-async-false {:v :false} {:expected-revision false})))))
+          (is (refused-as? :konserve/invalid-expected-revision
+                           (<! (settle #(k/assoc store :cas-async {:v :false} {:expected-revision false})))))
+          (is (refused-as? :konserve/invalid-expected-revision
+                           (<! (settle #(k/update-in store [:cas-async] (constantly {:v :false})
+                                                     {:expected-revision false})))))
+          (is (refused-as? :konserve/invalid-expected-revision
+                           (<! (settle #(k/assoc store :cas-async-false {:v :false} {:expected-revision false})))))
+          (is (refused-as? :konserve/invalid-expected-revision
+                           (<! (settle #(k/assoc store :cas-async-false {:v :nil} {:expected-revision nil})))))
           (is (= {:v 4} (<! (k/get store :cas-async nil))) ":expected-revision false wrote nothing")
           (is (false? (<! (k/exists? store :cas-async-false))))
-          (let [r-old (<! (k/revision store :cas-async))]
-            (<! (k/assoc-in store [:cas-async] {:v :meta-a} #(assoc % :revision r-old) {:sync? false}))
-            (is (not= r-old (<! (k/revision store :cas-async))) "assoc-in mints its own revision")
-            (is (rejected? (<! (k/assoc store :cas-async {:v :stale} {:expected-revision r-old}))))
-            (let [r1 (<! (k/revision store :cas-async))]
-              (<! (k/update-in store [:cas-async] #(assoc % :v :meta-u) #(assoc % :revision r1) {:sync? false}))
-              (is (not= r1 (<! (k/revision store :cas-async))) "update-in mints its own revision")
-              (is (rejected? (<! (k/assoc store :cas-async {:v :stale} {:expected-revision r1})))))
-            (is (= {:v :meta-u} (<! (k/get store :cas-async nil)))))
-          (<! (k/assoc-in store [:cas-async] {:v 4} #(assoc % :custom 42) {:sync? false}))
-          (is (= 42 (:custom (<! (k/get-meta store :cas-async nil)))) "other metadata is kept")
+          (<! (async-revision-hygiene store rejected? settle refused-as?))
 
           ;; See the sync arm: a backing's own bookkeeping must not be read back
           ;; as a value, or `k/keys` and the GC that walks it break permanently.
