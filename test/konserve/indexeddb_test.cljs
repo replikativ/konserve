@@ -354,6 +354,28 @@
              (<! (idb/delete-idb db-name))
              (done)))))
 
+(deftest ^:browser release-closes-only-the-owned-connection
+  (async done
+         (go
+           (let [config {:backend :indexeddb :name (str "release-" (random-uuid)) :id (random-uuid)}
+                 opts {:sync? false}
+                 first-store (<! (k/create-store config opts))
+                 second-store (<! (k/connect-store config opts))
+                 first-db (get-in first-store [:backing :db])
+                 second-db (get-in second-store [:backing :db])]
+             (try
+               (is (nil? (<! (k/release-store config first-store opts))))
+               (is (thrown? js/DOMException (.transaction first-db "")))
+               (is (some? (.transaction second-db "")))
+               (is (nil? (k/release-store config second-store {:sync? true})))
+               (is (thrown? js/DOMException (.transaction second-db "")))
+               (finally
+                 ;; Even a broken release must not wedge test cleanup.
+                 (when first-db (.close first-db))
+                 (when second-db (.close second-db))
+                 (<! (idb/delete-idb (:name config)))
+                 (done)))))))
+
 (deftest ^:browser append-store-async-test
   (async done
          (go

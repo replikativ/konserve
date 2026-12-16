@@ -342,10 +342,16 @@
                   (swap! errors conj {:key store-key :error err})
                   (swap! remaining-count dec))))))))
 
+(defn- close-db! [db]
+  ;; IDBDatabase.close prevents new transactions immediately. The browser
+  ;; finishes outstanding ones before closing the native connection.
+  (when db (.close db))
+  nil)
+
 (defrecord IndexedDBackingStore [db-name db]
   Object
   ;; needed to unref conn before can cycle database construction
-  (close [_] (go (when (some? db) (.close db))))
+  (close [_] (go (close-db! db)))
   storage-layout/PBackingStore
   (-create-blob [_this store-key env]
     (assert (not (:sync? env)) (str "-create-blob requires async, got env: " (pr-str env)))
@@ -507,11 +513,8 @@
 
    + all store ops are asynchronous only
 
-   + the database object must be 'unref'ed by calling db.close() before database
-   instances can be deleted. You can do this easily by calling store.close()
-   object method, which is unique to this impl. If you fail to maintain access to
-   db and core.async gets into a weird state due to an unhandled error, you
-   will be unable to delete the database until the vm is restarted
+   + Release each opened store with konserve.core/release-store before
+     deleting the database. An open IndexedDB connection blocks deletion.
 
    + As of November 2023 firefox does not support IDBFactory.databases() so
    expect list-dbs, db-exists?, & PBackingStore/-store-exists? to all throw. You
@@ -583,5 +586,8 @@
   (delete-idb name))
 
 (defmethod store/-release-store :indexeddb
-  [_config _store opts]
-  (if (:sync? opts) nil (go-try- nil)))
+  [_config store opts]
+  (let [db (get-in store [:backing :db])]
+    (if (:sync? opts)
+      (close-db! db)
+      (go-try- (close-db! db)))))
