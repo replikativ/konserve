@@ -1,6 +1,7 @@
 (ns konserve.indexeddb-test
   (:require [clojure.core.async :refer [go <! put! take! promise-chan alts! timeout]]
             [cljs.test :refer-macros [deftest is testing async]]
+            [konserve.binary :as binary]
             [konserve.cache :as kc]
             [konserve.compliance-test :refer [async-conditional-write-compliance-test]]
             [konserve.core :as k]
@@ -974,3 +975,32 @@
              (<! (async-conditional-write-compliance-test through))
              (<! (close-handles db-name backend))
              (done)))))
+
+(deftest binary-payload-offset
+  (async done
+         (go
+           (let [name (str "binary-" (random-uuid))
+                 store (<! (idb/connect-idb-store name))]
+             (try
+               (doseq [size [0 7 262145]]
+                 (let [data (js/Uint8Array. size)]
+                   (.fill data 71)
+                   (<! (k/bassoc store :payload data))
+                   (doseq [read! [(binary/to-bytes) idb/read-web-stream]]
+                     (let [payload (<! (k/bget store :payload read!))]
+                       (is (= size (.-length payload)))
+                       (is (.every payload #(= 71 %)))))))
+               (let [stream #(js/ReadableStream.
+                              #js {:start (fn [controller]
+                                            (.enqueue controller (js/Uint8Array. #js [1 2]))
+                                            (.enqueue controller (js/Uint8Array. #js [3 4 5]))
+                                            (.close controller))})
+                     read! (binary/to-bytes)]
+                 (is (= [4 5] (vec (js/Array.from (<! (read! {:input-stream (stream) :offset 3}))))))
+                 (is (= :konserve/truncated-prefix
+                        (:type (ex-data (<! (read! {:input-stream (stream) :offset 6})))))))
+               (catch :default e (is false (str e)))
+               (finally
+                 (<! (.close (:backing store)))
+                 (<! (idb/delete-idb name))
+                 (done)))))))

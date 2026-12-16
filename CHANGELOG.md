@@ -67,6 +67,7 @@ All notable, user-visible changes to konserve are documented here.
   choosing a compressor for new data can choose zstd there too.
 
 ### Fixed
+- IndexedDB binary reads now skip the record header in `konserve.binary/to-bytes`. The shared Web stream reader also fixes a trailing zero byte in multi-chunk `read-web-stream` results.
 - **`konserve.core` loads with trove 1.2.0.** Since 0.9.421 it failed to load
   on the JVM with `Method code too large!` when trove 1.2.0 was on the
   classpath, as it is through konserve-redis (carmine 3.8.0) or konserve-sync:

@@ -1,6 +1,7 @@
 (ns konserve.indexeddb
   (:require [clojure.core.async :refer [go take! put! close!] :include-macros true]
             [superv.async :refer [go-try- <?-] :include-macros true]
+            [konserve.binary :as binary]
             [konserve.compressor]
             [konserve.encryptor]
             [konserve.impl.defaults :as defaults]
@@ -685,30 +686,8 @@
   "Accepts the bget locked callback arg and returns a promise-chan containing
    a concatenated byte array with the first offset bytes dropped
    `(k/bget store :key read-web-stream)`"
-  [{:keys [input-stream offset]}]
-  (let [reader (.getReader input-stream)
-        chunks #js[]]
-    (with-promise out
-      (let [read-chunk (fn read-chunk []
-                         (.then (.read reader)
-                                (fn [result]
-                                  (if (.-done result)
-                                    (do
-                                      (some->> (.-value result) (.push chunks))
-                                      (if (== 1 (alength chunks))
-                                        (put! out (.slice (aget chunks 0) offset))
-                                        (let [total-length (reduce + (map count chunks))
-                                              final-array (js/Uint8Array. (inc total-length))
-                                              _i (atom 0)]
-                                          (doseq [chunk (array-seq chunks)]
-                                            (.set final-array chunk @_i)
-                                            (swap! _i + (alength chunk)))
-                                          (put! out (.slice final-array offset)))))
-                                    (do
-                                      (.push chunks (.-value result))
-                                      (read-chunk))))
-                                (fn [err] (put! out err))))]
-        (read-chunk)))))
+  [handle]
+  ((binary/to-bytes) handle))
 
 (defn connect-idb-store
   "Connect to a IndexedDB backed KV store with the given db name.
