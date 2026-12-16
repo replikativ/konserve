@@ -428,7 +428,10 @@
    were serialized. The sidecar is never renamed, so it is a stable thing to lock.
 
    It therefore PERSISTS after the write, and must be recognised as konserve's own
-   bookkeeping wherever store keys are enumerated. See `internal-artifact?`."
+   bookkeeping wherever store keys are enumerated. See `internal-artifact?`.
+
+   The IndexedDB backing reuses the suffix for its fence-token record (see
+   `konserve.indexeddb`), which takes no lock but is bookkeeping all the same."
   ".cas")
 
 (defn internal-artifact?
@@ -448,6 +451,23 @@
   (or (ends-with? store-key ".new")
       (ends-with? store-key ".backup")
       (ends-with? store-key cas-lock-suffix)))
+
+(def ^:private vanished-old
+  "What a fenced write reads when a self-fencing backing lost the key between
+   the existence probe and the read. Told apart from an ordinary `[nil nil]` by
+   identity, so `check-fenced!` can judge the key absent."
+  [nil nil])
+
+(declare check-revision!)
+
+(defn- check-fenced!
+  "The revision check of a fenced write (`expected` non-nil); nothing otherwise.
+   Outside the write's go block, which is at the JVM's method size limit."
+  [key expected exists? old]
+  (when (some? expected)
+    (check-revision! key expected
+                     (and exists? (not (identical? old vanished-old)))
+                     (first old))))
 
 (defn valid-revision?
   "Is `r` a revision a conditional write can match? What konserve mints: a
@@ -586,7 +606,17 @@
           ;; `:overwrite? true` for any top-level key, which is exactly the shape
           ;; a fenced pointer write has.
           overwrite?    (and (:overwrite? env) (nil? expected-revision))
-          env           (assoc env :overwrite? overwrite?)
+          ;; `:fence-cell` is ONE fenced write's scratch space, for a backing
+          ;; that evaluates the precondition itself (`PSelfConditionalWrite`) in
+          ;; two steps: its read of the old value records what it observed (a
+          ;; backing-level token), and its `-sync` makes the write conditional on
+          ;; that observation still holding. The read and the write go through
+          ;; different blob handles, so the observation needs a carrier scoped to
+          ;; this operation — a store-wide one keyed by the key is shared by
+          ;; concurrent operations on the same handle, and one of them can then
+          ;; fence on what ANOTHER operation read. Unused by every other backing.
+          env           (cond-> (assoc env :overwrite? overwrite?)
+                          expected-revision (assoc :fence-cell (atom nil)))
           store-key     (key->store-key key)
           _             (when (and (#{:read-binary :write-binary} operation)
                                    (refuse-plaintext-binary?
@@ -844,9 +874,23 @@
                                           ;; A FENCED write decides from the existence
                                           ;; probe taken UNDER the lock, not from the
                                           ;; pre-lock one.
+                                          ;; A backing that fences ITSELF takes no lock
+                                          ;; here, so the key can be deleted between
+                                          ;; that probe and this read: the key is then
+                                          ;; absent, and the check below must say so as
+                                          ;; a mismatch rather than leak the miss. Only
+                                          ;; there — under konserve's lock the key cannot
+                                          ;; vanish, and a miss would be a real fault —
+                                          ;; and only the backing's own not-found signal,
+                                          ;; which decoding never raises.
                                               (some? expected-revision)
                                               (if exists-under-lock?
-                                                (<?- (read-blob blob read-handlers serializers env))
+                                                (try (<?- (read-blob blob read-handlers serializers env))
+                                                     (catch #?(:clj Exception :cljs js/Error) e
+                                                       (if (and (store-key-not-found? e)
+                                                                (satisfies? protocols/PSelfConditionalWrite backing))
+                                                         vanished-old
+                                                         (throw e))))
                                                 [nil nil])
                                           ;; full overwrite never needs the old value
                                               overwrite? [nil nil]
@@ -862,8 +906,7 @@
                                               :else [nil nil])]
                                     ;; `some?`, never truthiness: a falsy token that
                                     ;; skipped this check would be an unconditional write.
-                                    (when (some? expected-revision)
-                                      (check-revision! key expected-revision exists-under-lock? (first old)))
+                                    (check-fenced! key expected-revision exists-under-lock? old)
                                     ;; RENAME MODE: hand the target back BEFORE `update-blob`
                                     ;; moves `.new` over it. Everything the target was
                                     ;; opened for is done — `old` is read, the revision

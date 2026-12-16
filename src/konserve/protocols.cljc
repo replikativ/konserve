@@ -159,7 +159,9 @@
                  OS advisory lock; node filestore: an O_EXCL lockfile, which a
                  crashed writer leaves behind where the kernel would have
                  released an advisory one. NOT across NFS or any network
-                 filesystem, where advisory locks are unreliable)
+                 filesystem, where advisory locks are unreliable;
+                 IndexedDB: a readwrite transaction, across every tab and
+                 worker of the origin — the only writers that can reach it)
        :global   atomic against every writer anywhere          (S3: If-Match)
 
      A DOMAIN rather than a boolean because the API is uniform and the guarantee is
@@ -180,6 +182,18 @@
      that HAS one takes it. A key gets one the first time a conditional write or
      a revision-bearing read touches it; keys that are never fenced pay only an
      existence probe.
+
+     WHEN THE CALLER'S FUNCTION RUNS. A lock-based claim (memory, the
+     filestores) holds its exclusion from the read of the old value through the
+     write, so a conflict is always found before `update-in`'s `up-fn` runs. A
+     self-fenced claim is OPTIMISTIC: konserve compares the revision it read, runs
+     `up-fn`, and the storage layer evaluates the condition again as the value is
+     written (IndexedDB's readwrite transaction, S3's If-Match). A writer landing
+     between those two is caught there, after `up-fn` ran. The write is refused
+     and nothing is stored, but `up-fn` has executed — which is why callers must
+     keep it free of side effects. Providing the stronger promise would mean
+     holding exclusion across the caller's computation, which none of these
+     storage layers can do without a lock konserve would have to add.
 
      WHO IS EXCLUDED, and the limit that is not konserve's to fix. Conditional
      writes are optimistic concurrency control, so they order writers that

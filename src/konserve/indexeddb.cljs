@@ -78,49 +78,222 @@
                                 {:cause %
                                  :caller 'konserve.indexeddb/read-blob}))))))
 
-(defn write-blob [db key blob]
-  (let [req (.put (.objectStore (.transaction db #js[""] "readwrite") "") blob key)]
+;;==============================================================================
+;; Conditional writes
+;;
+;; The revision a caller fences on is konserve's own `:revision`, minted into the
+;; metadata of every write (see `konserve.utils/meta-update`). konserve compares
+;; it against the value its read decoded (`defaults/check-revision!`), but that
+;; read and this write are separate transactions, and the metadata cannot be
+;; compared INSIDE a transaction: it is serialized (possibly compressed and
+;; encrypted) inside a Blob whose bytes are only reachable through a promise, and
+;; awaiting one lets the transaction commit underneath us.
+;;
+;; So the write is fenced one level down, the way S3 fences on an ETag: next to a
+;; FENCEABLE key's value lives a fence record, `<store-key>.cas`, holding an
+;; opaque token. The fenced read takes the value and the token in ONE readwrite
+;; transaction (minting a token if the key has none yet) and records the token in
+;; the operation's `:fence-cell`; the fenced write re-reads the token and the
+;; key's existence and puts value and fresh token in ONE readwrite transaction,
+;; only if nothing moved. IndexedDB serializes overlapping readwrite
+;; transactions across every tab and worker of the origin, so read-compare-write
+;; is one step for all of them.
+;;
+;; WHO IS ORDERED: writers running this code. An earlier konserve in another tab
+;; writes and deletes without touching the fence record, so a fenced write can
+;; overwrite its work inside the window between the fenced read and the write.
+;; The database version is unchanged (no upgrade, no blocked tabs), so nothing
+;; keeps such a tab out; a rollout must not leave old-version writers on a
+;; database that is written conditionally.
+;;
+;; Every request below is issued synchronously or from a request callback of the
+;; same transaction. Nothing parks, nothing awaits a promise: the transaction
+;; would auto-commit at the first event-loop turn with no request pending.
+;;
+;; Who keeps the token moving: every write and delete of this backing. A write
+;; renews the token if the key has a fence record (keys never fenced — the
+;; content-addressed bulk of a store — get none and pay one `.get` inside the
+;; write's own transaction); a delete removes it with the value. Tokens never
+;; repeat, so a key deleted and re-created is never mistaken for the one read.
+
+(defn- fence-key
+  "The fence record of `store-key`. The `.cas` suffix is konserve's sidecar
+   suffix, so enumeration already skips it (`defaults/internal-artifact?`)."
+  [store-key]
+  (str store-key defaults/cas-lock-suffix))
+
+(def ^:private fence-token-prefix
+  "Random once per runtime: two tabs counting from 1 never mint the same token."
+  (str (random-uuid)))
+
+(def ^:private fence-token-counter (atom 0))
+
+(defn- next-fence-token []
+  (str fence-token-prefix "-" (swap! fence-token-counter inc)))
+
+(defn- renew-fence-token!
+  "Inside a readwrite transaction: give a FENCEABLE key a fresh token, so a
+   conditional writer that read before this write is rejected. Keys without a
+   fence record are left without one."
+  [os store-key]
+  (let [fk (fence-key store-key)
+        req (.get os fk)]
+    (set! (.-onsuccess req)
+          (fn [_]
+            (when-not (undefined? (.-result req))
+              (.put os (next-fence-token) fk))))))
+
+(defn- readwrite-tx
+  "Run `issue!` on the object store of one fresh readwrite transaction.
+   `issue!` gets the object store and a `reject!` fn: called from a request
+   callback with an error, it aborts the transaction and that error is what the
+   returned channel delivers. Otherwise the channel closes once the transaction
+   has COMMITTED, not merely once a request succeeded."
+  [db caller issue!]
+  (with-promise out
+    (let [tx (.transaction db #js[""] "readwrite")
+          rejection (atom nil)]
+      (set! (.-oncomplete tx) #(close! out))
+      (set! (.-onabort tx)
+            #(put! out (or @rejection
+                           (ex-info "IndexedDB transaction aborted"
+                                    {:cause (.-error tx)
+                                     :caller caller}))))
+      (issue! (.objectStore tx "")
+              (fn reject! [e]
+                (reset! rejection e)
+                (.abort tx))))))
+
+(defn write-blob
+  "Unconditional put of `blob` at `key`, renewing its fence token if it has one."
+  [db key blob]
+  (readwrite-tx db 'konserve.indexeddb/write-blob
+                (fn [os _]
+                  (.put os blob key)
+                  (renew-fence-token! os key))))
+
+(defn- conditional-write-blob
+  "Put `blob` at `key` only if the key is as the fenced read observed it:
+   `expected` is the caller's revision, `observed` the fence token that
+   operation's read recorded. A create (`expected` is `defaults/absent`) needs
+   the key absent. Either way the key leaves with a fresh token: a key written
+   conditionally is fenceable from then on."
+  [db key blob expected observed logical-key]
+  (if (and (not= expected defaults/absent) (nil? observed))
+    ;; Nothing read in this operation, so there is nothing to compare against.
+    ;; Unreachable through `io-operation`, which reads before it writes; refuse
+    ;; rather than write unconditionally.
+    (go (ex-info "Cannot honour :expected-revision: no fence token was read for this key, so the write cannot be made conditional."
+                 {:type :konserve/conditional-write-unsupported
+                  :key  logical-key}))
+    (readwrite-tx
+     db 'konserve.indexeddb/conditional-write-blob
+     (fn [os reject!]
+       (let [exists-req (.getKey os key)]
+         (set! (.-onsuccess exists-req)
+               (fn [_]
+                 (let [exists? (not (undefined? (.-result exists-req)))
+                       token-req (.get os (fence-key key))]
+                   (set! (.-onsuccess token-req)
+                         (fn [_]
+                           (let [token (.-result token-req)]
+                             (if (if (= expected defaults/absent)
+                                   (not exists?)
+                                   (and exists? (= observed token)))
+                               (do (.put os blob key)
+                                   (.put os (next-fence-token) (fence-key key)))
+                               (reject! (ex-info "Conditional write rejected: the stored revision is not the one this value was derived from."
+                                                 {:type     :konserve/revision-mismatch
+                                                  :key      logical-key
+                                                  :expected expected}))))))))))))))
+
+(defn- read-fenced-blob
+  "The value at `key` and its fence token, from ONE readwrite transaction —
+   readwrite because a key read for a fenced write gets a token if it has none
+   (written before this backing fenced, or only ever written unconditionally).
+   Delivers `[blob token]`, or the not-found signal for an absent key."
+  [db key]
+  (let [result (atom nil)
+        done (readwrite-tx
+              db 'konserve.indexeddb/read-fenced-blob
+              (fn [os _]
+                (let [value-req (.get os key)]
+                  (set! (.-onsuccess value-req)
+                        (fn [_]
+                          (let [blob (.-result value-req)]
+                            (if (undefined? blob)
+                              (reset! result (store-key-not-found-ex key))
+                              (let [fk (fence-key key)
+                                    token-req (.get os fk)]
+                                (set! (.-onsuccess token-req)
+                                      (fn [_]
+                                        (let [token (.-result token-req)]
+                                          (if (undefined? token)
+                                            (let [minted (next-fence-token)]
+                                              (.put os minted fk)
+                                              (reset! result [blob minted]))
+                                            (reset! result [blob token])))))))))))))]
     (with-promise out
-      (set! (.-onsuccess req) #(close! out))
-      (set! (.-onerror req)
-            #(put! out (ex-info (str "error writing blob at key '" key "'")
-                                {:cause %
-                                 :caller 'konserve.indexeddb/write-blob}))))))
+      ;; Delivered only after COMMIT: a token minted by a transaction that then
+      ;; aborted would be a token no write can ever match.
+      (take! done (fn [err] (put! out (or err @result)))))))
 
 ;;==============================================================================
 
 (defn flush-blob
-  [^BackingBlob {:keys [db key buf snapshot-blob header metadata value]}]
+  [^BackingBlob {:keys [db key buf snapshot-blob header metadata value]} env]
   (let [bin (cond
               (some? buf) #js[buf]
               (some? snapshot-blob) #js[snapshot-blob]
               :else #js[header metadata value])
-        blob (js/Blob. bin #js{:type "application/octet-stream"})]
+        blob (js/Blob. bin #js{:type "application/octet-stream"})
+        expected (:expected-revision env)]
     (with-promise out
-      (take! (write-blob db key blob)
+      (take! (if (some? expected)
+               (conditional-write-blob db key blob expected
+                                       (some-> (:fence-cell env) deref)
+                                       (first (:key-vec env)))
+               (write-blob db key blob))
              (fn [err]
-               (if err
+               (cond
+                 (nil? err) (close! out)
+                 ;; konserve's own verdicts pass through unwrapped: callers
+                 ;; dispatch on their `:type`.
+                 (#{:konserve/revision-mismatch :konserve/conditional-write-unsupported}
+                  (:type (ex-data err)))
+                 (put! out err)
+                 :else
                  (put! out (ex-info (str "error writing blob to objectStore at key '" key "'")
                                     {:cause err
-                                     :caller 'konserve.indexeddb/flush-blob}))
-                 (close! out)))))))
+                                     :caller 'konserve.indexeddb/flush-blob}))))))))
 
 (defn- get-blob
   "Batch handles retain the immutable Blob selected by their read transaction.
-   Ordinary single-key handles read from IndexedDB as before."
-  [{:keys [db key snapshot-blob]}]
-  (if (some? snapshot-blob)
-    (go snapshot-blob)
-    (read-blob db key)))
+   Ordinary single-key handles read from IndexedDB as before. The read of a
+   fenced write (`:fence-cell` in `env`) also takes the key's fence token and
+   records it there for the write half of the same operation."
+  [{:keys [db key snapshot-blob]} env]
+  (cond
+    (some? snapshot-blob) (go snapshot-blob)
+    (:fence-cell env)
+    (with-promise out
+      (take! (read-fenced-blob db key)
+             (fn [res]
+               (if (instance? js/Error res)
+                 (put! out res)
+                 (let [[blob token] res]
+                   (reset! (:fence-cell env) token)
+                   (put! out blob))))))
+    :else (read-blob db key)))
 
 (defn- get-buf
   "this ensures that blobs are cached on BackingBlobs as ArrayBuffers and read
    from the db only once."
-  [^BackingBlob {:keys [buf] :as bb}]
+  [^BackingBlob {:keys [buf] :as bb} env]
   (with-promise out
     (if (some? buf)
       (put! out buf)
-      (take! (get-blob bb)
+      (take! (get-blob bb env)
              (fn [res]
                (if (instance? js/Error res)
                  (put! out res)
@@ -131,9 +304,9 @@
                                (put! out %))))))))))
 
 (defn- read-header
-  [^BackingBlob {:keys [_db _key _buf] :as this}]
+  [^BackingBlob {:keys [_db _key _buf] :as this} env]
   (with-promise out
-    (take! (get-buf this)
+    (take! (get-buf this env)
            (fn [res]
              (cond
                ;; propagate not-found un-wrapped so io-operation recognises it
@@ -150,7 +323,7 @@
 (defn- read-binary
   [bb meta-size locked-cb]
   (with-promise out
-    (take! (get-blob bb)
+    (take! (get-blob bb nil)
            (fn [res]
              (cond
                (store-key-not-found? res) (put! out res)
@@ -191,12 +364,24 @@
                                  :reason "IndexedDB transaction error"
                                  :cause %})))
 
+      ;; A transaction can abort with no request error to report — at commit,
+      ;; or when aborted explicitly — and then neither handler above fires.
+      ;; The channel is a promise-chan: whichever terminal event comes first wins.
+      (set! (.-onabort tx)
+            #(put! out (ex-info "Transaction aborted"
+                                {:reason "IndexedDB transaction aborted"
+                                 :cause (.-error tx)
+                                 :caller 'konserve.indexeddb/multi-write-blobs})))
+
       ;; Process each key-value pair in the transaction
       (doseq [[store-key data] store-key-values]
         (let [{:keys [header meta value]} data
               bin #js[header meta value]
               blob (js/Blob. bin #js{:type "application/octet-stream"})
               req (.put os blob store-key)]
+          ;; In this transaction, so a fenced writer that read any of these
+          ;; keys before it is rejected — as with a single write.
+          (renew-fence-token! os store-key)
 
           (set! (.-onsuccess req)
                 #(do (swap! results assoc store-key true)
@@ -232,6 +417,15 @@
                                  :reason "IndexedDB transaction error"
                                  :cause %})))
 
+      ;; A transaction can abort with no request error to report — at commit,
+      ;; or when aborted explicitly — and then neither handler above fires.
+      ;; The channel is a promise-chan: whichever terminal event comes first wins.
+      (set! (.-onabort tx)
+            #(put! out (ex-info "Transaction aborted"
+                                {:reason "IndexedDB transaction aborted"
+                                 :cause (.-error tx)
+                                 :caller 'konserve.indexeddb/multi-delete-blobs})))
+
       ;; Process each key deletion in the transaction
       (doseq [store-key store-keys]
         ;; First check if key exists
@@ -240,6 +434,8 @@
                 (fn []
                   (let [existed? (not (undefined? (.-result get-req)))
                         del-req (.delete os store-key)]
+                    ;; The fence record goes with the value — see `-delete-blob`.
+                    (.delete os (fence-key store-key))
                     (set! (.-onsuccess del-req)
                           (fn [] (swap! results assoc store-key existed?)))
                     (set! (.-onerror del-req)
@@ -258,9 +454,9 @@
                  storage-layout/PBackingLock
                  (-release [_this _env] (go)))]
       (go lock))) ;no-op but the alternative is to overwrite defaults/update-blob
-  (-sync [this _env] (.force this true))
+  (-sync [this env] (flush-blob this env))
   (-close [this _env] (go (.close this)))
-  (-read-header [this _env] (read-header this)) ;=> ch<buf|err>
+  (-read-header [this env] (read-header this env)) ;=> ch<buf|err>
   (-read-meta [_this meta-size _env]
     (let [view (js/Uint8Array. buf)
           bytes (.slice view
@@ -284,7 +480,7 @@
   (-write-binary [this _meta-size blob _env]
     (go (set! (.-value this) blob)))
   Object
-  (force [this _metadata?] (flush-blob this))
+  (force [this _metadata?] (flush-blob this nil))
   (close [this]
     (do
       (set! (.-db this) nil)
@@ -352,19 +548,34 @@
   Object
   ;; needed to unref conn before can cycle database construction
   (close [_] (go (close-db! db)))
+
+  ;; IndexedDB evaluates the precondition itself, in a readwrite transaction
+  ;; (see "Conditional writes" above), so konserve must take no sidecar lock of
+  ;; its own — `-get-lock` here is a no-op and could not provide one anyway.
+  protocols/PSelfConditionalWrite
+
+  protocols/PConditionalWrite
+  ;; :machine. Every tab and worker of the origin opens this same database, and
+  ;; IndexedDB serializes their overlapping readwrite transactions, so the
+  ;; compare and the write are one step against all of them — all of them that
+  ;; run this code; see "Conditional writes" on earlier konserve versions.
+  ;; Nothing outside this browser profile on this host can reach the database
+  ;; at all, so there is no wider set of writers to claim.
+  (-conditional-write-domain [_] :machine)
+
   storage-layout/PBackingStore
   (-create-blob [_this store-key env]
     (assert (not (:sync? env)) (str "-create-blob requires async, got env: " (pr-str env)))
     (go (open-backing-blob db store-key)))
   (-delete-blob [_this key env]
     (assert (not (:sync? env)) (str "-delete-blob requires async, got env: " (pr-str env)))
-    (let [req (.delete (.objectStore (.transaction db #js[""] "readwrite") "") key)]
-      (with-promise out
-        (set! (.-onsuccess req) #(close! out))
-        (set! (.-onerror req)
-              #(put! out (ex-info (str "error deleting blob at key '" key "'")
-                                  {:cause %
-                                   :caller 'konserve.indexeddb/-delete-blob}))))))
+    ;; Value and fence record in one transaction. A fenced writer that read
+    ;; this key then finds no token and is rejected; a later re-create starts
+    ;; from a token it can never have read, since tokens never repeat.
+    (readwrite-tx db 'konserve.indexeddb/-delete-blob
+                  (fn [os _]
+                    (.delete os key)
+                    (.delete os (fence-key key)))))
   (-migratable [_this _key _store-key _env] (go nil)) ;; no migration key (contract: key or nil)
   (-blob-exists? [_this key env]
     (assert (not (:sync? env)) (str "-blob-exists? requires async, got env: " (pr-str env)))
@@ -543,7 +754,16 @@
                                                         config)}
                             (dissoc params :config))
         backing            (IndexedDBackingStore. db-name nil)]
-    (defaults/connect-default-store backing store-config)))
+    (if-not (get-in store-config [:config :sync-blob?])
+      ;; `-sync` is this backing's ONLY persistence point: a blob is assembled in
+      ;; memory and put when synced, and `-close` discards it. Without the flag
+      ;; every write was silently dropped — and a conditional one reported
+      ;; success with a fresh revision for a value that was never stored.
+      (go (ex-info "The IndexedDB backend requires :sync-blob? true: syncing a blob is how it writes, so without it nothing would be stored."
+                   {:type       :store-configuration-error
+                    :config-key :sync-blob?
+                    :config     (:config store-config)}))
+      (defaults/connect-default-store backing store-config))))
 
 ;; =============================================================================
 ;; Multimethod Registration for konserve.store dispatch
