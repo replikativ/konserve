@@ -2,7 +2,10 @@
   (:require [clojure.core.async :refer [go <! put! take! promise-chan]]
             [cljs.test :refer-macros [deftest is testing async]]
             [konserve.cache :as kc]
+            [konserve.compliance-test :refer [async-conditional-write-compliance-test]]
             [konserve.core :as k]
+            [konserve.impl.defaults :as defaults]
+            [konserve.tiered :as tiered]
             [konserve.utils :refer [multi-key-capable?]]
             [konserve.indexeddb :as idb]
             [konserve.impl.storage-layout :as layout :refer [PReadMissSafe]]
@@ -498,3 +501,227 @@
                  (some-> first-store :backing .-db .close))
                (<! (idb/delete-idb db-name))
                (done))))))
+
+#!=====================
+#! Conditional writes
+
+(defn- mismatch? [v] (= :konserve/revision-mismatch (:type (ex-data v))))
+
+(defn- raw-keys
+  "Every key in the object store, konserve's bookkeeping included."
+  [store]
+  (let [out (promise-chan)
+        req (.getAllKeys (.objectStore (.transaction (get-in store [:backing :db]) #js[""]) ""))]
+    (set! (.-onsuccess req) #(put! out (set (array-seq (.-result req)))))
+    (set! (.-onerror req) #(put! out #{::error}))
+    out))
+
+(defn- fence-record? [store k]
+  (go (contains? (<! (raw-keys store)) (str (defaults/key->store-key k) ".cas"))))
+
+(defn- fresh-handles
+  "Two connections to one fresh database: what two tabs of an origin hold."
+  [db-name]
+  (go
+    (<! (idb/delete-idb db-name))
+    [(<! (idb/connect-idb-store db-name)) (<! (idb/connect-idb-store db-name))]))
+
+(defn- close-handles [db-name & stores]
+  (go
+    (doseq [s stores] (<! (.close (:backing s))))
+    (<! (idb/delete-idb db-name))))
+
+(defn- fenced-write-across
+  "One fenced write on `store`'s backing, split at the seam between its two
+   transactions — the fenced read and the conditional put — with `interleave`
+   run in between. konserve's own revision check is not involved: this isolates
+   what IndexedDB itself guarantees across that window.
+
+   The write puts back the bytes the read saw, so a write that should have been
+   rejected shows up as the interleaved writer's work being undone."
+  [store k interleave]
+  (go
+    (let [backing (:backing store)
+          store-key (defaults/key->store-key k)
+          env {:sync? false :expected-revision "some-revision" :fence-cell (atom nil) :key-vec [k]}
+          read-blob (<! (layout/-create-blob backing store-key env))
+          _ (<! (layout/-read-header read-blob env))
+          observed @(:fence-cell env)]
+      (<! (interleave))
+      {:observed observed
+       :result (<! (layout/-sync (idb/->BackingBlob (:db backing) store-key (.-buf read-blob) nil nil nil nil)
+                                 env))})))
+
+(deftest ^:browser conditional-write-compliance-test
+  (async done
+         (go
+           (let [db-name "cas-compliance-test"
+                 _ (<! (idb/delete-idb db-name))
+                 store (<! (idb/connect-idb-store db-name))]
+             (is (= :machine (k/conditional-write-domain store)))
+             (<! (async-conditional-write-compliance-test store))
+             (<! (close-handles db-name store))
+             (done)))))
+
+(deftest ^:browser conditional-write-domain-test
+  (async done
+         (go
+           (<! (idb/delete-idb "cas-domain-test"))
+           (let [in-place (<! (idb/connect-idb-store "cas-domain-test"))
+                 staged (<! (idb/connect-idb-store "cas-domain-test" :config {:in-place? false}))]
+             (is (= :machine (k/conditional-write-domain in-place)))
+             (is (nil? (k/conditional-write-domain staged))
+                 "a staged write would compare against the staging key, so no claim")
+             (<! (close-handles "cas-domain-test" in-place staged))
+             (done)))))
+
+(deftest ^:browser conditional-write-two-handles-test
+  (async done
+         (go
+           (let [db-name "cas-two-handles-test"
+                 [a b] (<! (fresh-handles db-name))]
+             (<! (k/assoc a :head {:v 0}))
+             (testing "two tabs fencing on one revision: exactly one wins"
+               (let [r0 (<! (k/revision a :head))
+                     _ (is (= r0 (<! (k/revision b :head))) "both tabs read the same revision")
+                     ;; Both started before either is awaited.
+                     wa (k/assoc a :head {:v :a} {:expected-revision r0})
+                     wb (k/assoc b :head {:v :b} {:expected-revision r0})
+                     ra (<! wa)
+                     rb (<! wb)]
+                 (is (= 1 (count (filter mismatch? [ra rb]))) (pr-str [ra rb]))
+                 (is (= 1 (count (remove mismatch? [ra rb]))))
+                 (is (= (if (mismatch? ra) {:v :b} {:v :a})
+                        (<! (k/get a :head)) (<! (k/get b :head)))
+                     "the stored value is the winner's, seen alike from both tabs")))
+             (testing "no increment is lost when two tabs race fenced read-modify-writes"
+               (<! (k/assoc a :counter 0))
+               (let [per-handle 12
+                     conflicts (atom 0)
+                     increment! (fn [store]
+                                  (go (loop []
+                                        (let [[v rev] (<! (k/get store :counter nil {:with-revision? true}))
+                                              res (<! (k/assoc store :counter (inc v) {:expected-revision rev}))]
+                                          (if (mismatch? res)
+                                            (do (swap! conflicts inc) (recur))
+                                            res)))))
+                     runs (doall (for [s [a b] _ (range per-handle)] (increment! s)))]
+                 (doseq [r runs] (is (not (instance? js/Error (<! r))) "every increment eventually lands"))
+                 (is (= (* 2 per-handle) (<! (k/get a :counter)))
+                     (str "every increment counted; conflicts retried: " @conflicts))))
+             (<! (close-handles db-name a b))
+             (done)))))
+
+(deftest ^:browser conditional-write-missing-and-recreated-key-test
+  (async done
+         (go
+           (let [db-name "cas-recreate-test"
+                 [a b] (<! (fresh-handles db-name))]
+             (testing "a missing key"
+               (is (= k/absent (<! (k/revision a :k))))
+               (is (mismatch? (<! (k/assoc a :k {:v :no} {:expected-revision "never-issued"}))))
+               (is (false? (<! (k/exists? a :k))) "a rejected write leaves the key missing")
+               (is (false? (<! (fence-record? a :k))) "and leaves no bookkeeping behind")
+               (is (not (mismatch? (<! (k/assoc a :k {:v 1} {:expected-revision k/absent})))))
+               (is (true? (<! (fence-record? a :k))) "a conditional write makes the key fenceable"))
+             (testing "deleted and re-created by an unconditional write"
+               (let [r0 (<! (k/revision a :k))]
+                 (is (true? (<! (k/dissoc b :k))))
+                 (is (false? (<! (fence-record? a :k))) "the fence record goes with the value")
+                 (<! (k/assoc b :k {:v :recreated}))
+                 (is (mismatch? (<! (k/assoc a :k {:v :stale} {:expected-revision r0}))))
+                 (is (= {:v :recreated} (<! (k/get a :k))))))
+             (testing "deleted and re-created by a conditional create"
+               (let [r0 (<! (k/revision a :k))]
+                 (is (true? (<! (k/dissoc b :k))))
+                 (is (not (mismatch? (<! (k/assoc b :k {:v :created} {:expected-revision k/absent})))))
+                 (is (not= r0 (<! (k/revision a :k))) "a re-created key never reuses a revision")
+                 (is (mismatch? (<! (k/assoc a :k {:v :stale} {:expected-revision r0}))))
+                 (is (= {:v :created} (<! (k/get a :k))))))
+             (<! (close-handles db-name a b))
+             (done)))))
+
+(deftest ^:browser conditional-write-window-test
+  ;; The seam konserve's revision check cannot close: between the fenced read
+  ;; and the conditional put. Every writer of this backing must move the token.
+  (async done
+         (go
+           (let [db-name "cas-window-test"
+                 [a b] (<! (fresh-handles db-name))
+                 noop #(go nil)]
+             (<! (k/assoc a :k {:v 0}))
+             (is (false? (<! (fence-record? a :k))) "unconditional writes leave unfenced keys alone")
+             (let [{:keys [observed result]} (<! (fenced-write-across a :k noop))]
+               (is (string? observed) "the fenced read mints a token for a key that has none")
+               (is (nil? result) "nothing in between: the write lands")
+               (is (= {:v 0} (<! (k/get a :k)))))
+             (doseq [[label interleave expected]
+                     [["an unconditional write" #(k/assoc b :k {:v :b}) {:v :b}]
+                      ["a fenced write" #(go (<! (k/assoc b :k {:v :fenced}
+                                                          {:expected-revision (<! (k/revision b :k))})))
+                       {:v :fenced}]
+                      ["a multi-key write" #(k/multi-assoc b {:k {:v :multi} :other 1}) {:v :multi}]
+                      ["an update-in" #(k/update-in b [:k :v] (constantly :updated)) {:v :updated}]
+                      ["a delete" #(k/dissoc b :k) ::absent]
+                      ["a multi-key delete" #(k/multi-dissoc b [:k :other]) ::absent]
+                      ["a delete and re-create" #(go (<! (k/dissoc b :k)) (<! (k/assoc b :k {:v :again})))
+                       {:v :again}]]]
+               (testing label
+                 (<! (k/assoc a :k {:v :before}))
+                 (let [{:keys [result]} (<! (fenced-write-across a :k interleave))]
+                   (is (mismatch? result) (pr-str result))
+                   (is (= expected (<! (k/get a :k ::absent)))
+                       "the interleaved writer's work stands"))))
+             (<! (close-handles db-name a b))
+             (done)))))
+
+(deftest ^:browser conditional-write-pre-existing-key-test
+  ;; Stores written before this backing fenced have no fence records, and the
+  ;; oldest have no revision in their metadata. Neither needs a migration.
+  (async done
+         (go
+           (let [db-name "cas-pre-existing-test"
+                 [a b] (<! (fresh-handles db-name))]
+             (testing "a key with a revision but no fence record"
+               (<! (k/assoc a :old {:v 1}))
+               (is (false? (<! (fence-record? a :old))))
+               (let [r0 (<! (k/revision a :old))]
+                 (is (string? r0))
+                 (<! (k/assoc b :old {:v 2}))
+                 (is (mismatch? (<! (k/assoc a :old {:v :stale} {:expected-revision r0})))
+                     "fenced from the first conditional write")
+                 (is (not (mismatch? (<! (k/assoc a :old {:v 3}
+                                                  {:expected-revision (<! (k/revision a :old))})))))
+                 (is (= {:v 3} (<! (k/get b :old))))))
+             (testing "a key whose metadata predates revisions"
+               (<! (p/-assoc-in a [:ancient] (fn [_] {:key :ancient :type :edn :last-write (js/Date.)})
+                                {:v 1} {:sync? false}))
+               (is (= :konserve/revision-unavailable (:type (ex-data (<! (k/revision a :ancient)))))
+                   "no token to hand out")
+               (is (= :konserve/revision-unavailable
+                      (:type (ex-data (<! (k/assoc a :ancient {:v :no} {:expected-revision k/absent}))))))
+               (is (= {:v 1} (<! (k/get a :ancient))) "a refused write writes nothing")
+               (<! (k/assoc b :ancient {:v 2}))
+               (let [r (<! (k/revision a :ancient))]
+                 (is (string? r) "one unconditional write mints a revision")
+                 (is (not (mismatch? (<! (k/assoc a :ancient {:v 3} {:expected-revision r})))))))
+             (<! (close-handles db-name a b))
+             (done)))))
+
+(deftest ^:browser tiered-conditional-write-test
+  (async done
+         (go
+           (let [db-name "cas-tiered-test"
+                 _ (<! (idb/delete-idb db-name))
+                 backend (<! (idb/connect-idb-store db-name))
+                 through (<! (tiered/connect-tiered-store (<! (memory/new-mem-store (atom {}))) backend
+                                                          :write-policy :write-through))
+                 behind (<! (tiered/connect-tiered-store (<! (memory/new-mem-store (atom {}))) backend
+                                                         :write-policy :write-behind))]
+             (is (= :machine (k/conditional-write-domain through))
+                 "write-through reports the IndexedDB backend's domain")
+             (is (nil? (k/conditional-write-domain behind))
+                 "write-behind cannot report a rejection, so it claims nothing")
+             (<! (async-conditional-write-compliance-test through))
+             (<! (close-handles db-name backend))
+             (done)))))

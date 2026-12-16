@@ -9,6 +9,12 @@ All notable, user-visible changes to konserve are documented here.
   demand with `konserve.secret/ref`. Plain strings under known credential
   keys still work and now trigger a warning once per key. See
   [Credential handling](doc/credentials.md).
+- **Conditional writes on IndexedDB.** `:expected-revision` and
+  `:with-revision?` now work on the IndexedDB backend, with domain `:machine`:
+  the compare and the write are one readwrite transaction, atomic against every
+  tab and worker of the origin. A key gets a small `<key>.cas` fence record the
+  first time a conditional write touches it; keys never written conditionally
+  are stored exactly as before, and existing databases need no upgrade.
 
 ### Changed
 - `AESGCMEncryptor` is now a type. The map constructor is gone and the
