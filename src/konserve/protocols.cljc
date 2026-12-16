@@ -162,7 +162,7 @@
                  filesystem, where advisory locks are unreliable;
                  IndexedDB: a readwrite transaction, across every tab and
                  worker of the origin — the only writers that can reach it)
-       :global  atomic against every writer anywhere          (S3: If-Match)
+       :global   atomic against every writer anywhere          (S3: If-Match)
 
      A DOMAIN rather than a boolean because the API is uniform and the guarantee is
      not. `true` would let a caller planning to run two processes against a memory
