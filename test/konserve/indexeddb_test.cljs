@@ -943,8 +943,12 @@
                                 {:v 1} {:sync? false}))
                (is (= :konserve/revision-unavailable (:type (ex-data (<! (k/revision a :ancient)))))
                    "no token to hand out")
+               ;; create-if-absent is decided by existence, so the key's missing
+               ;; revision does not matter: it exists, and that is a mismatch
+               (is (mismatch? (<! (k/assoc a :ancient {:v :no} {:expected-revision k/absent}))))
                (is (= :konserve/revision-unavailable
-                      (:type (ex-data (<! (k/assoc a :ancient {:v :no} {:expected-revision k/absent}))))))
+                      (:type (ex-data (<! (k/assoc a :ancient {:v :no} {:expected-revision "not-a-stored-token"})))))
+                   "a token cannot be compared with a revision that is not there")
                (is (= {:v 1} (<! (k/get a :ancient))) "a refused write writes nothing")
                (<! (k/assoc b :ancient {:v 2}))
                (let [r (<! (k/revision a :ancient))]
