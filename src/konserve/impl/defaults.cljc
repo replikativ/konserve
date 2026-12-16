@@ -826,16 +826,23 @@
                                           ;; A FENCED write decides from the existence
                                           ;; probe taken UNDER the lock, not from the
                                           ;; pre-lock one.
-                                          ;; A backing that fences itself takes no lock
+                                          ;; A backing that fences ITSELF takes no lock
                                           ;; here, so the key can be deleted between
                                           ;; that probe and this read: the key is then
                                           ;; absent, and the check below must say so as
-                                          ;; a mismatch rather than leak the miss.
+                                          ;; a mismatch rather than leak the miss. Only
+                                          ;; there — under konserve's lock the key cannot
+                                          ;; vanish, and a miss would be a real fault —
+                                          ;; and only the backing's own not-found signal,
+                                          ;; which decoding never raises.
                                               expected-revision
                                               (if exists-under-lock?
                                                 (try (<?- (read-blob blob read-handlers serializers env))
                                                      (catch #?(:clj Exception :cljs js/Error) e
-                                                       (if (store-key-not-found? e) [nil nil] (throw e))))
+                                                       (if (and (store-key-not-found? e)
+                                                                (satisfies? protocols/PSelfConditionalWrite backing))
+                                                         [nil nil]
+                                                         (throw e))))
                                                 [nil nil])
                                           ;; full overwrite never needs the old value
                                               overwrite? [nil nil]

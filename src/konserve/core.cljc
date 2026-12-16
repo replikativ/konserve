@@ -481,10 +481,20 @@
   `opts` may carry **`:expected-revision`** — a token from [[revision]], or
   `konserve.core/absent` for \"the key must not exist\". The update then
   happens only if the stored revision is still that one, and otherwise throws
-  `:konserve/revision-mismatch` having written nothing and WITHOUT running
-  `up-fn`. Use it when the decision to update was made from an earlier read and
-  must not silently drift; plain `update-in` remains the tool for \"recompute from
-  whatever is current\", since `up-fn` already sees the current value.
+  `:konserve/revision-mismatch` having written nothing. Use it when the decision
+  to update was made from an earlier read and must not silently drift; plain
+  `update-in` remains the tool for \"recompute from whatever is current\", since
+  `up-fn` already sees the current value.
+
+  WHETHER `up-fn` RUNS ON A REJECTED UPDATE depends on when the conflict is
+  found. A revision that is already stale when the store reads the old value is
+  rejected before `up-fn` runs, on every store. A store that fences
+  OPTIMISTICALLY — the comparison is made again by the storage layer as the
+  value is written (IndexedDB's transaction, a conditional PUT) — can find a
+  writer that landed after that read; it has then already run `up-fn`, and
+  refuses the write all the same. So `up-fn` must be free of side effects: it may
+  run for an update that is then rejected. The stored value and the write hooks
+  are unaffected either way — nothing is written and no hook fires.
 
   **`:with-revision? true`** additionally reports the revision the update
   PRODUCED, changing the result shape from `[old new]` to `[[old new] revision]`.

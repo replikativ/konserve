@@ -99,6 +99,13 @@
 ;; transactions across every tab and worker of the origin, so read-compare-write
 ;; is one step for all of them.
 ;;
+;; WHO IS ORDERED: writers running this code. An earlier konserve in another tab
+;; writes and deletes without touching the fence record, so a fenced write can
+;; overwrite its work inside the window between the fenced read and the write.
+;; The database version is unchanged (no upgrade, no blocked tabs), so nothing
+;; keeps such a tab out; a rollout must not leave old-version writers on a
+;; database that is written conditionally.
+;;
 ;; Every request below is issued synchronously or from a request callback of the
 ;; same transaction. Nothing parks, nothing awaits a promise: the transaction
 ;; would auto-commit at the first event-loop turn with no request pending.
@@ -357,6 +364,15 @@
                                  :reason "IndexedDB transaction error"
                                  :cause %})))
 
+      ;; A transaction can abort with no request error to report — at commit,
+      ;; or when aborted explicitly — and then neither handler above fires.
+      ;; The channel is a promise-chan: whichever terminal event comes first wins.
+      (set! (.-onabort tx)
+            #(put! out (ex-info "Transaction aborted"
+                                {:reason "IndexedDB transaction aborted"
+                                 :cause (.-error tx)
+                                 :caller 'konserve.indexeddb/multi-write-blobs})))
+
       ;; Process each key-value pair in the transaction
       (doseq [[store-key data] store-key-values]
         (let [{:keys [header meta value]} data
@@ -400,6 +416,15 @@
                                 {:type :not-supported
                                  :reason "IndexedDB transaction error"
                                  :cause %})))
+
+      ;; A transaction can abort with no request error to report — at commit,
+      ;; or when aborted explicitly — and then neither handler above fires.
+      ;; The channel is a promise-chan: whichever terminal event comes first wins.
+      (set! (.-onabort tx)
+            #(put! out (ex-info "Transaction aborted"
+                                {:reason "IndexedDB transaction aborted"
+                                 :cause (.-error tx)
+                                 :caller 'konserve.indexeddb/multi-delete-blobs})))
 
       ;; Process each key deletion in the transaction
       (doseq [store-key store-keys]
@@ -532,9 +557,10 @@
   protocols/PConditionalWrite
   ;; :machine. Every tab and worker of the origin opens this same database, and
   ;; IndexedDB serializes their overlapping readwrite transactions, so the
-  ;; compare and the write are one step against all of them. Nothing outside
-  ;; this browser profile on this host can reach the database at all, so there
-  ;; is no wider set of writers to claim.
+  ;; compare and the write are one step against all of them — all of them that
+  ;; run this code; see "Conditional writes" on earlier konserve versions.
+  ;; Nothing outside this browser profile on this host can reach the database
+  ;; at all, so there is no wider set of writers to claim.
   (-conditional-write-domain [_] :machine)
 
   storage-layout/PBackingStore
@@ -728,7 +754,16 @@
                                                         config)}
                             (dissoc params :config))
         backing            (IndexedDBackingStore. db-name nil)]
-    (defaults/connect-default-store backing store-config)))
+    (if-not (get-in store-config [:config :sync-blob?])
+      ;; `-sync` is this backing's ONLY persistence point: a blob is assembled in
+      ;; memory and put when synced, and `-close` discards it. Without the flag
+      ;; every write was silently dropped — and a conditional one reported
+      ;; success with a fresh revision for a value that was never stored.
+      (go (ex-info "The IndexedDB backend requires :sync-blob? true: syncing a blob is how it writes, so without it nothing would be stored."
+                   {:type       :store-configuration-error
+                    :config-key :sync-blob?
+                    :config     (:config store-config)}))
+      (defaults/connect-default-store backing store-config))))
 
 ;; =============================================================================
 ;; Multimethod Registration for konserve.store dispatch

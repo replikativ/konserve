@@ -183,6 +183,18 @@
      a revision-bearing read touches it; keys that are never fenced pay only an
      existence probe.
 
+     WHEN THE CALLER'S FUNCTION RUNS. A lock-based claim (memory, the
+     filestores) holds its exclusion from the read of the old value through the
+     write, so a conflict is always found before `update-in`'s `up-fn` runs. A
+     self-fenced claim is OPTIMISTIC: konserve compares the revision it read, runs
+     `up-fn`, and the storage layer evaluates the condition again as the value is
+     written (IndexedDB's readwrite transaction, S3's If-Match). A writer landing
+     between those two is caught there, after `up-fn` ran. The write is refused
+     and nothing is stored, but `up-fn` has executed — which is why callers must
+     keep it free of side effects. Providing the stronger promise would mean
+     holding exclusion across the caller's computation, which none of these
+     storage layers can do without a lock konserve would have to add.
+
      WHO IS EXCLUDED, and the limit that is not konserve's to fix. Conditional
      writes are optimistic concurrency control, so they order writers that
      PARTICIPATE. A writer that issues an unconditional write overwrites whatever

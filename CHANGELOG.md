@@ -12,9 +12,17 @@ All notable, user-visible changes to konserve are documented here.
 - **Conditional writes on IndexedDB.** `:expected-revision` and
   `:with-revision?` now work on the IndexedDB backend, with domain `:machine`:
   the compare and the write are one readwrite transaction, atomic against every
-  tab and worker of the origin. A key gets a small `<key>.cas` fence record the
-  first time a conditional write touches it; keys never written conditionally
-  are stored exactly as before, and existing databases need no upgrade.
+  tab and worker of the origin that runs a konserve version with this change.
+  A tab still running an earlier konserve writes without moving the fence, so
+  it is not ordered against conditional writers: a rollout must not leave
+  old-version writers on the same database. A key gets a small `<key>.cas`
+  fence record the first time a conditional write reads or creates it,
+  whether that write lands or is rejected; keys no conditional write has touched are stored
+  exactly as before, and existing databases need no upgrade. The backend now
+  refuses `:sync-blob? false` at connect: it never persisted anything without
+  that flag, and a conditional write would have reported success unwritten.
+  A conditional `update-in` on this backend can run `up-fn` and still be
+  rejected (see `konserve.core/update-in`), so `up-fn` must be side-effect free.
 
 ### Changed
 - `AESGCMEncryptor` is now a type. The map constructor is gone and the
