@@ -16,7 +16,7 @@
      filestore (JVM)              {:input-stream <InputStream>}
      node-filestore, :sync? true  {:blob <js/Buffer>}
      node-filestore, async        {:input-stream <fs.ReadStream> :size n}
-     indexeddb                    {:input-stream <web ReadableStream>}
+     indexeddb                    {:input-stream <web ReadableStream> :offset n}
      memory                       {:input-stream <the bytes that were bassoc'd>}
 
    Only ONE of those differences is inherent to the platform: `fs.ReadStream` and
@@ -72,19 +72,30 @@
 
 #?(:cljs
    (defn- drain-web-stream
-     "Drain a WHATWG ReadableStream into a promise-chan of one Uint8Array."
-     [stream]
+     "Skip the IndexedDB record prefix, even across stream chunks."
+     [stream offset]
      (let [out (promise-chan)
            reader (.getReader stream)
            chunks #js []]
-       (letfn [(step []
+       (letfn [(finish [value]
+                 (.releaseLock reader)
+                 (put! out value)
+                 (close! out))
+               (step [skip]
                  (-> (.read reader)
                      (.then (fn [res]
                               (if (.-done res)
-                                (do (put! out (concat-u8 chunks)) (close! out))
-                                (do (.push chunks (.-value res)) (step)))))
-                     (.catch (fn [e] (put! out e) (close! out)))))]
-         (step))
+                                (finish (if (pos? skip)
+                                          (ex-info "Binary stream ended before its payload"
+                                                   {:type :konserve/truncated-prefix :offset offset})
+                                          (concat-u8 chunks)))
+                                (let [chunk (.-value res)
+                                      n (.-length chunk)]
+                                  (when (< skip n)
+                                    (.push chunks (.subarray chunk skip)))
+                                  (step (max 0 (- skip n)))))))
+                     (.catch finish)))]
+         (step (or offset 0)))
        out)))
 
 #?(:cljs
@@ -107,7 +118,7 @@
       we are already inside the `\"readable\"` that woke the callback. Note the
       stream is NOT destroyed — node-filestore opened it on the fd konserve is
       managing, and destroying it raises."
-     [stream]
+     [^js stream]
      (let [out (promise-chan)
            chunks #js []
            pump (fn pump []
@@ -157,8 +168,8 @@
   ([] (to-bytes {:sync? false}))
   ([opts]
    (let [sync? (:sync? opts)]
-     (fn [{:keys [blob input-stream]}]
-       (let [handle (or blob input-stream)]
+     (fn [{:keys [blob input-stream offset]}]
+       (let [^js handle (or blob input-stream)]
          (cond
            (nil? handle)
            (if sync? nil (doto (promise-chan) (close!)))
@@ -178,7 +189,7 @@
                                 {:type :konserve/sync-stream-unsupported
                                  :handle-type (str (type handle))}))
                 (cond
-                  (some? (.-getReader handle)) (drain-web-stream handle)
+                  (some? (.-getReader handle)) (drain-web-stream handle offset)
                   (some? (.-on handle)) (drain-node-stream handle)
                   :else (throw (ex-info (str "konserve.binary/to-bytes does not recognise this "
                                              "binary handle. Expected bytes, a WHATWG "
