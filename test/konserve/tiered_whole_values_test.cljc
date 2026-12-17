@@ -137,3 +137,26 @@
                "a stored keyword is a value, not cache state")
            (finally
              ((requiring-resolve 'konserve.filestore/delete-store) dir)))))))
+
+(deftest binary-cache-is-bounded-and-owned
+  (doseq [limit [nil 2 3]]
+    (let [{:keys [frontend backend]} (tiered-store)
+          store (tiered/connect-tiered-store frontend backend :opts sync-opts
+                                             :binary-cache-max-bytes limit)
+          payload #?(:clj (byte-array [1 2 3]) :cljs (js/Uint8Array. #js [1 2 3]))]
+      (k/bassoc backend :blob payload sync-opts)
+      (is (= :ok (k/bget store :blob (fn [{:keys [blob]}] #?(:clj (aset-byte blob 0 (byte 9)) :cljs (aset blob 0 9)) :ok) awaited)))
+      (is (= (= 3 limit) (k/exists? frontend :blob sync-opts)))
+      (when (= 3 limit)
+        (is (= 1 (k/bget frontend :blob #(aget (:blob %) 0) sync-opts)))))))
+
+(deftest a-binary-fill-observes-the-generation-before-the-callback
+  (let [{:keys [frontend backend]} (tiered-store)
+        store (tiered/connect-tiered-store frontend backend :opts sync-opts
+                                           :binary-cache-max-bytes 3)]
+    (k/bassoc backend :blob #?(:clj (byte-array [1]) :cljs (js/Uint8Array. #js [1])) sync-opts)
+    (is (= :ok (k/bget store :blob (fn [_]
+                                     (swap! (:cache-generation store) inc)
+                                     :ok)
+                       awaited)))
+    (is (not (k/exists? frontend :blob sync-opts)))))
