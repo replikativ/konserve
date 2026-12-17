@@ -30,6 +30,9 @@ All notable, user-visible changes to konserve are documented here.
   rejected (see `konserve.core/update-in`), so `up-fn` must be side-effect free.
 
 ### Changed
+- Tiered stores now populate the frontend for whole byte-array `:blob`
+  reads. The cache owns a copy and uses the same generation check as EDN.
+  Stream handles retain their existing pass-through behavior.
 - fress 0.4.317 -> 0.4.325, for ClojureScript: signed BigInts encode without
   assigning to immutable locals, so they work in ES modules.
 - `AESGCMEncryptor` is now a type. The map constructor is gone and the

@@ -578,12 +578,12 @@
 
 (declare ^:private tiered-store?)
 
-(defn- bounded-blob [blob limit]
+(defn- copy-blob [blob]
   ;; Streaming backends keep their normal lifetime and buffering contract.
   ;; Copy before exposing the buffer to a potentially mutating callback.
-  #?(:clj (when (and (bytes? blob) (<= (alength ^bytes blob) limit))
+  #?(:clj (when (bytes? blob)
             (aclone ^bytes blob))
-     :cljs (when (and (instance? js/Uint8Array blob) (<= (.-byteLength blob) limit))
+     :cljs (when (instance? js/Uint8Array blob)
              (js/Uint8Array. blob))))
 
 (defrecord TieredStore [frontend-store backend-store write-policy read-policy locks cache-lock cache-generation config]
@@ -830,22 +830,20 @@
                    :frontend-first
                    (if (<?- (-exists? frontend-store key opts))
                      (<?- (-bget frontend-store key locked-cb opts))
-                     (if-let [limit (:binary-cache-max-bytes config)]
-                       (let [generation @cache-generation
-                             captured (volatile! nil)
-                             capture (fn [handle]
-                                       (vreset! captured (bounded-blob (:blob handle) limit))
-                                       (locked-cb handle))
-                             result (<?- (-bget backend-store key capture opts))]
-                         (when-let [bytes @captured]
-                           (<?- (start-read-through!
-                                 frontend-store cache-lock cache-generation generation
-                                 #(-bassoc frontend-store key (partial meta-update key :binary)
-                                           bytes (frontend-opts opts))
-                                 {:api-op :bassoc :key key :value bytes}
-                                 opts)))
-                         result)
-                       (<?- (-bget backend-store key locked-cb opts))))
+                     (let [generation @cache-generation
+                           captured (volatile! nil)
+                           capture (fn [handle]
+                                     (vreset! captured (copy-blob (:blob handle)))
+                                     (locked-cb handle))
+                           result (<?- (-bget backend-store key capture opts))]
+                       (when-let [bytes @captured]
+                         (<?- (start-read-through!
+                               frontend-store cache-lock cache-generation generation
+                               #(-bassoc frontend-store key (partial meta-update key :binary)
+                                         bytes (frontend-opts opts))
+                               {:api-op :bassoc :key key :value bytes}
+                               opts)))
+                       result))
 
                    :frontend-only
                    (<?- (-bget frontend-store key locked-cb opts))))))
@@ -1046,8 +1044,6 @@
    Options:
    - :write-policy      #{:write-through :write-behind :write-around} (default :write-through)
    - :read-policy       #{:frontend-first :frontend-only} (default :frontend-first)
-   - :binary-cache-max-bytes  Opt in to caching whole byte-array :blob reads
-     up to this size per object. Streams pass through. Default off.
    - :sync?             Boolean for synchronous/asynchronous operation (default false)
 
    Write policies:
@@ -1056,16 +1052,15 @@
    - :write-around   Write only to backend, invalidate frontend (bypass cache)
 
    Read policies:
-   - :frontend-first Check frontend first, fallback to backend (populates frontend)
+   - :frontend-first Check frontend first, fallback to backend. EDN and
+     materialized byte-array :blob reads populate the frontend. Streaming
+     handles pass through without buffering or changing their lifetime.
    - :frontend-only  Only read from frontend."
   [frontend-store backend-store & {:keys [write-policy read-policy opts]
                                    :or {write-policy :write-through
                                         read-policy :frontend-first
                                         opts {:sync? false}}
                                    :as params}]
-  (when-let [limit (:binary-cache-max-bytes params)]
-    (when-not (nat-int? limit)
-      (throw (ex-info "Expected a non-negative binary cache limit" {:limit limit}))))
   (when-not (contains? write-policies write-policy)
     (throw (ex-info "Invalid write policy" {:provided write-policy :valid write-policies})))
   (when-not (contains? read-policies read-policy)
