@@ -403,11 +403,19 @@ Combines a fast frontend store (e.g., in-memory) with a durable backend store (e
 
 *Write policies:*
 - =:write-through= - Write to backend, then frontend synchronously
-- =:write-around= - Write only to backend, invalidate frontend
+- =:write-around= - Commit to the backend and wait for frontend eviction
+- =:write-behind= - Write to the frontend and schedule backend persistence
+- =:frontend-only= - Write only to the local frontend
 
 *Read policies:*
 - =:frontend-first= - Check frontend first, fallback to backend (populates frontend)
 - =:frontend-only= - Only read from frontend
+
+A frontend miss can cache a whole EDN value or a materialized binary
+=:blob=. Stream handles pass through without buffering. Read-through is
+normally asynchronous. Use =:await-read-through? true= to wait for the fill.
+Writes through the same tiered store take precedence over older cache fills.
+Independent changes to a backend require separate invalidation.
 
 The tiered store supports multi-key operations (=multi-get=, =multi-assoc=, =multi-dissoc=)
 when both stores support them. During initialization, =multi-get= combined with =multi-assoc=

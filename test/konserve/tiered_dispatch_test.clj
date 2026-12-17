@@ -3,6 +3,7 @@
    core.async, and their fills must land once the lock is free."
   (:require [clojure.core.async :as a]
             [clojure.test :refer [deftest is testing]]
+            [konserve.binary :as binary]
             [konserve.core :as k]
             [konserve.impl.mutex :as mutex]
             [konserve.memory :refer [new-mem-store]]
@@ -120,32 +121,64 @@
             "the fill took the lock and gave it back")
         (is (not (k/exists? frontend :k {:sync? true})) "and wrote nothing")))))
 
-(deftest a-write-through-write-lands-after-an-older-fill
-  (doseq [[op write expected] [[:multi-assoc #(k/multi-assoc %1 {:k :new} %2) :new]
-                               [:multi-dissoc #(k/multi-dissoc %1 [:k] %2) ::absent]
-                               [:dissoc #(k/dissoc %1 :k %2) ::absent]]
+(defn- after-queued-fill!
+  "Hold the cache lock until the read has queued its fill and the write
+   has joined the queue behind it. A bypassing write finishes too early."
+  [store read! write!]
+  (let [lock (:cache-lock store)]
+    (is (mutex/try-acquire! lock))
+    (let [written (try
+                    (is (not= ::timeout (deref (future (read!)) 5000 ::timeout)))
+                    (is (= 1 (await-count #(count (:waiters @lock)) 1 2000)) "the fill is queued")
+                    (let [f (future (write!))]
+                      (await-count #(if (or (realized? f) (= 2 (count (:waiters @lock)))) 1 0)
+                                   1 5000)
+                      (is (= 2 (count (:waiters @lock))) "the write waits behind the fill")
+                      f)
+                    (finally (mutex/release! lock)))
+          result (deref written 5000 ::timeout)]
+      (is (not= ::timeout result))
+      (is (not (instance? Throwable result)))
+      (is (= 1 (await-count #(if (mutex/held? lock) 0 1) 1 2000))))))
+
+(def ^:private policies [:write-through :write-around :write-behind :frontend-only])
+
+(defn- run-op [sync? value]
+  (if sync? value (a/<!! value)))
+
+(deftest edn-writes-order-after-an-older-fill
+  (doseq [policy policies
+          [op write value] [[:assoc #(k/assoc %1 :k :new %2) :new]
+                            [:update #(k/update %1 :k (constantly :new) %2) :new]
+                            [:multi-assoc #(k/multi-assoc %1 {:k :new} %2) :new]
+                            [:multi-dissoc #(k/multi-dissoc %1 [:k] %2) ::absent]
+                            [:dissoc #(k/dissoc %1 :k %2) ::absent]]
           sync? [false true]]
-    (testing (str op " :sync? " sync? ": a fill that read the old value before
-              the write is queued on the cache lock; the write is ordered after
-              it, so the fill cannot overwrite the write in the frontend")
+    (testing (str policy " " op " sync? " sync?)
       (let [{:keys [frontend backend store]} (tiered-store)
-            lock (:cache-lock store)
+            store (assoc store :write-policy policy)
             opts {:sync? sync?}
-            run #(let [r (write store opts)] (if sync? r (a/<!! r)))]
+            expected (if (= policy :write-around) ::absent value)]
         (k/assoc backend :k :old {:sync? true})
-        (is (mutex/try-acquire! lock))
-        (let [written (try
-                        (is (= :old (k/get store :k nil {:sync? true})))
-                        (is (= 1 (await-count #(count (:waiters @lock)) 1 2000)) "the fill is queued")
-                        (let [f (future (run))]
-                          ;; release once the write is queued behind the fill,
-                          ;; or, if it does not wait for the lock, has finished
-                          (await-count #(if (or (realized? f) (= 2 (count (:waiters @lock)))) 1 0)
-                                       1 5000)
-                          f)
-                        (finally
-                          (mutex/release! lock)))]
-          (is (not= ::timeout (deref written 5000 ::timeout)) "the write finished"))
-        (is (= 1 (await-count #(if (mutex/held? lock) 0 1) 1 2000)))
-        (is (= expected (k/get frontend :k ::absent {:sync? true})) "the frontend holds the write")
-        (is (= expected (k/get store :k ::absent {:sync? true})))))))
+        (after-queued-fill! store
+                            #(is (= :old (run-op sync? (k/get store :k nil opts))))
+                            #(run-op sync? (write store opts)))
+        (is (= expected (k/get frontend :k ::absent {:sync? true})))
+        (is (= (if (and (= policy :frontend-only) (= value ::absent)) :old value)
+               (k/get store :k ::absent {:sync? true})))))))
+
+(deftest binary-writes-and-deletes-order-after-an-older-fill
+  (doseq [policy policies delete? [true false] sync? [false true]]
+    (testing (str policy " delete? " delete? " sync? " sync?)
+      (let [{:keys [frontend backend store]} (tiered-store)
+            store (assoc store :write-policy policy)
+            opts {:sync? sync?}
+            read! #(some-> (run-op sync? (k/bget % :k (binary/to-bytes opts) opts)) vec)]
+        (k/bassoc backend :k (byte-array [1]) {:sync? true})
+        (after-queued-fill! store
+                            #(is (= [1] (read! store)))
+                            #(run-op sync? (if delete?
+                                             (k/dissoc store :k opts)
+                                             (k/bassoc store :k (byte-array [2]) opts))))
+        (is (= (when-not (or delete? (= policy :write-around)) [2]) (read! frontend)))
+        (is (= (if delete? (when (= policy :frontend-only) [1]) [2]) (read! store)))))))

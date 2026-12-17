@@ -33,6 +33,15 @@ All notable, user-visible changes to konserve are documented here.
 - Tiered stores now populate the frontend for whole byte-array `:blob`
   reads. The cache owns a copy and uses the same generation check as EDN.
   Stream handles retain their existing pass-through behavior.
+- Tiered EDN, binary and batch writes now use the same cache lock and
+  generation across all policies. A queued read-through fill cannot restore
+  an older value after a write or deletion. Write-around waits for eviction.
+  An eviction failure after backend success reports
+  `:konserve/tiered-cache-invalidation-failed` with `:backend-committed? true`.
+  Synchronous ClojureScript writes that would overtake an active fill of
+  the same key fail before committing with `:konserve/tiered-sync-cache-contention`.
+  A frontend-only or write-behind write also reports contention if it
+  cannot acquire the cache lock synchronously. Async writes wait.
 - fress 0.4.317 -> 0.4.325, for ClojureScript: signed BigInts encode without
   assigning to immutable locals, so they work in ES modules.
 - `AESGCMEncryptor` is now a type. The map constructor is gone and the
@@ -194,9 +203,7 @@ All notable, user-visible changes to konserve are documented here.
   frontend `multi-assoc` evicts its keys instead of only logging, and a failed
   eviction throws `:konserve/tiered-cache-invalidation-failed` with
   `:backend-committed? true`, naming the keys under `:keys` (and, for one
-  key, `:key` as before). On ClojureScript a synchronous write that finds the
-  lock held still only evicts, so a fill already past its check can restore
-  old values, as for `assoc-in`.
+  key, `:key` as before).
 - **`batch-dissoc` on a lock-free store (LMDB) accepts every key the store
   accepts.** It ordered its per-key locks by hashing each key, also on lock-free
   stores, which take no locks: hasch cannot hash some key types, e.g.
@@ -227,8 +234,8 @@ All notable, user-visible changes to konserve are documented here.
   holder's critical section and then release the holder's lock. ClojureScript
   cannot wait synchronously; the asynchronous API waits. A synchronous
   single-key write-through write (`assoc`, `update` and their `-in` forms) to
-  a tiered store whose cache lock an async operation holds still succeeds and
-  evicts the key from the frontend. Batch writes are unchanged.
+  a tiered store whose cache lock is held can evict the frontend key
+  after committing if no active fill is already writing that key.
 - **go-checking and per-key locks:** under `clojure.core.async.go-checking`, a
   synchronous call inside a go block that would wait for a per-key lock throws,
   as `<!!` does; one that finds the lock free proceeds. The tiered cache's
@@ -262,8 +269,8 @@ All notable, user-visible changes to konserve are documented here.
   option, which evicts as before) to a key the frontend does not hold leaves
   it uncached instead of replaying, and a top-level update caches the value
   the backend stored (replayed on an empty frontend, it ran the function on
-  nothing: backend `10`, `(update store k (fnil inc 0))` cached `1`); a key the
-  frontend holds is replayed onto as before. A persistent frontend (IndexedDB,
+  nothing: backend `10`, `(update store k (fnil inc 0))` cached `1`); a warm
+  cache receives the complete value the backend committed. A persistent frontend (IndexedDB,
   a file store) keeps partial entries written before the upgrade; under
   `:write-through` or `:write-around` its entries are disposable and can be
   cleared, but under `:write-behind` or `:frontend-only` it may hold the only
@@ -281,10 +288,7 @@ All notable, user-visible changes to konserve are documented here.
   mode; the frontend write is still synchronous for a synchronous read. Under
   `clojure.core.async.go-checking` the blocking wait threw, so a synchronous
   read never warmed the cache; it now warms a frontend that is not itself a
-  tiered store, as it does without go-checking, and so with the same known
-  gaps: a delete, batch or binary write, or a write under another policy does
-  not advance the cache generation, so a fill queued before one can write the
-  older value back. Work in a fill that blocks by itself (a single-key fill into a
+  tiered store, as it does without go-checking. Work in a fill that blocks by itself (a single-key fill into a
   write-through tiered frontend, or a write hook that writes synchronously to
   the store while the lock is held) can still hold a dispatch thread.
   ClojureScript is unchanged: a synchronous read's fill is dropped when the
