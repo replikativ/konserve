@@ -60,6 +60,21 @@
       (is (nil? (k/get-in store [:root :b] nil awaited)))
       (is (= {:a 99} (cached frontend :root))))))
 
+(deftest write-through-replaces-a-stale-cached-root
+  (let [{:keys [frontend backend store]} (tiered-store)
+        calls (atom 0)]
+    (k/assoc store :row {:n 0 :other true} sync-opts)
+    (k/assoc backend :row {:n 10 :other false} sync-opts)
+    (k/update-in store [:row :n] (fn [v] (swap! calls inc) (inc v)) sync-opts)
+    (is (= 1 @calls))
+    (is (= {:n 11 :other false} (cached frontend :row) (cached backend :row)))
+    (k/assoc backend :row {:n 12 :other true} sync-opts)
+    (k/assoc-in store [:row :other] false sync-opts)
+    (is (= {:n 12 :other false} (cached frontend :row) (cached backend :row)))
+    (k/assoc backend :row {:n 13} sync-opts)
+    (k/update store :row #(update % :n inc) sync-opts)
+    (is (= {:n 14} (cached frontend :row) (cached backend :row)))))
+
 (deftest a-write-through-write-caches-no-part-of-a-value
   (testing "a nested write to a key the frontend does not hold leaves it
             uncached; replaying it cached the written path as the value"
@@ -84,7 +99,7 @@
       (k/update-in store [:m :a] (fnil inc 0) sync-opts)
       (is (= ::absent (cached frontend :m)))
       (is (= {:a 2 :b 2} (k/get store :m nil sync-opts)))))
-  (testing "a key the frontend holds is replayed onto, as before"
+  (testing "a warm key receives the whole backend result"
     (let [{:keys [frontend store]} (tiered-store)]
       (k/assoc store :root {:a 1 :b 2} sync-opts)
       (k/assoc-in store [:root :c] 3 sync-opts)
