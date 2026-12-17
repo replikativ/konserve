@@ -538,43 +538,23 @@
                                      (= 1 (count keys)) (clojure.core/assoc :key (first keys)))
                                    e)))))))
 
-(defn ^:private replay-unless-partial
-  "Replay a write-through write on the frontend, unless that would cache part
-   of a value as the whole.
-
-   Under `:read-policy :frontend-first` the frontend is a cache of the backend.
-   A nested write (`reads-or-nests?`: a path below the key, or an update, which
-   starts from the stored value) applied to a key the frontend does not hold
-   would store only the written path, or the update function's result on
-   nothing, as the key's value, and later reads would take it as the whole
-   value. For such a key `absent-fn` runs instead, when given: a top-level
-   update caches the value the backend stored. Otherwise the key stays
-   uncached and the next read goes to the backend. A key the frontend holds is
-   the backend's value, so replaying on it is correct, as is a top-level
-   `assoc`, which writes the whole value.
-
-   Under `:read-policy :frontend-only` reads see only the frontend, so the
-   write is always replayed there. Runs under the cache lock."
-  [frontend-store read-policy key-vec reads-or-nests? replay-fn absent-fn opts]
+(defn- cache-write-result
+  "A cached key can lag the owner. Install the whole value it committed,
+   including siblings of a nested write. Preserve cold nested misses and
+   the independent :frontend-only view. Runs under the cache lock."
+  [frontend-store read-policy key-vec meta-up-fn backend-result replay-fn opts]
   (async+sync (:sync? opts)
               *default-sync-translation*
               (go-try-
-               (if (or (not= read-policy :frontend-first)
-                       (not reads-or-nests?)
-                       (<?- (-exists? frontend-store (first key-vec) (frontend-opts opts))))
-                 (<?- (replay-fn))
-                 (when absent-fn
-                   (<?- (absent-fn)))))))
-
-(defn ^:private stored-value-fn
-  "For a top-level write-through update, a fn caching the value the backend
-   stored, which the protocol returns as the second element of `[old new]`;
-   nil for any other write or result shape."
-  [frontend-store key-vec meta-up-fn backend-result opts]
-  (when (and (not (next key-vec))
-             (vector? backend-result)
-             (= 2 (count backend-result)))
-    #(-assoc-in frontend-store key-vec meta-up-fn (second backend-result) (frontend-opts opts))))
+               (let [key (first key-vec)
+                     fopts (frontend-opts opts)]
+                 (cond
+                   (= read-policy :frontend-only) (<?- (replay-fn))
+                   (and (next key-vec) (not (<?- (-exists? frontend-store key fopts)))) nil
+                   (and (vector? backend-result) (= 2 (count backend-result)))
+                   (<?- (-assoc-in frontend-store [key] meta-up-fn (second backend-result) fopts))
+                   ;; A backend with no whole-value result cannot safely warm the cache.
+                   :else (<?- (-dissoc frontend-store key fopts)))))))
 
 (declare ^:private tiered-store?)
 
@@ -723,10 +703,9 @@
                        (try
                          (<?- (update-frontend-after-backend
                                frontend-store [(first key-vec)] cache-lock cache-generation
-                               #(replay-unless-partial
-                                 frontend-store read-policy key-vec true
+                               #(cache-write-result
+                                 frontend-store read-policy key-vec meta-up-fn backend-result
                                  (fn [] (-update-in frontend-store key-vec meta-up-fn up-fn (frontend-opts opts)))
-                                 (stored-value-fn frontend-store key-vec meta-up-fn backend-result opts)
                                  opts)
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
@@ -770,10 +749,9 @@
                        (try
                          (<?- (update-frontend-after-backend
                                frontend-store [(first key-vec)] cache-lock cache-generation
-                               #(replay-unless-partial
-                                 frontend-store read-policy key-vec (boolean (next key-vec))
+                               #(cache-write-result
+                                 frontend-store read-policy key-vec meta-up-fn backend-result
                                  (fn [] (-assoc-in frontend-store key-vec meta-up-fn val (frontend-opts opts)))
-                                 nil
                                  opts)
                                opts))
                          (catch #?(:clj Exception :cljs js/Error) e
