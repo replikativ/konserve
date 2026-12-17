@@ -336,30 +336,6 @@
        (finally
          (mutex/release! cache-lock))))))
 
-(defn ^:private invalidate-frontend!
-  "Fire-and-forget frontend invalidation for one key. Returns the `go` channel, which every
-   caller discards — the write-around policies do not wait for the frontend to catch up.
-
-   A TOP-LEVEL fn rather than a `go` inlined in the record's method bodies: an inner `go`
-   macroexpands into a complete state machine, and the enclosing `go-try-` then runs
-   core.async's ioc transform over a body containing all of that generated code — measured at
-   a ~6x compile-time multiplier per nesting, and `async+sync` compiles each body twice. The
-   four nested blocks were most of this namespace's ~2 s load."
-  [frontend-store key opts]
-  (go (try
-        (<?- (-dissoc frontend-store key opts))
-        (catch #?(:clj Exception :cljs js/Error) e
-          (log/warn :konserve/tiered-frontend-invalidation-failed {:key key :error e})))))
-
-(defn ^:private invalidate-frontend-keys!
-  "`invalidate-frontend!` for several keys, in order. Returns the `go` channel, discarded."
-  [frontend-store keys opts]
-  (go (try
-        (doseq [k keys]
-          (<?- (-dissoc frontend-store k opts)))
-        (catch #?(:clj Exception :cljs js/Error) e
-          (log/warn :konserve/tiered-frontend-invalidation-failed {:kvs-keys keys :error e})))))
-
 (defn- complete-read-through
   "Populate one frontend read and run its write hook.
 
@@ -395,10 +371,7 @@
    synchronously to this store waits for this lock, which by then may have
    passed to the next queued fill.
 
-   The generation check covers writes that advance the generation before the
-   fill checks it: write-through writes and deletes. A binary write, or a write
-   under another policy, does not advance it, so a fill queued before one can
-   write the older value back."
+   Every write policy advances the generation under the same cache lock."
   [frontend-store cache-lock cache-generation observed-generation
    populate-fn hook-event opts]
   (go
@@ -427,36 +400,61 @@
         (log/debug :konserve/tiered-frontend-populate-failed
                    {:event hook-event :error e})))))
 
+#?(:cljs
+   (defn- track-fill [active event populate!]
+     ;; The cache lock serializes fills. A synchronous writer can invalidate
+     ;; one still waiting for the lock, but cannot overtake a parked write.
+     (fn []
+       (vreset! active event)
+       (go-try-
+        (try (<?- (populate!))
+             (finally (vreset! active nil)))))))
+
+(defn- check-fill-contention! [store keys opts]
+  #?(:cljs
+     (when (:sync? opts)
+       (when-let [event @(::active-fill store)]
+         (when (some #(if (= :multi-assoc (:api-op event))
+                        (contains? (:kvs event) %)
+                        (= (:key event) %)) keys)
+           (throw (ex-info "A cache fill is writing this key asynchronously."
+                           {:type :konserve/tiered-sync-cache-contention})))))
+     :default nil))
+
 (defn- start-read-through!
   "Await a cache fill when requested; otherwise preserve fire-and-forget reads."
-  [frontend-store cache-lock cache-generation observed-generation
-   populate-fn hook-event opts]
-  (if (:await-read-through? opts)
-    (complete-read-through frontend-store cache-lock cache-generation
-                           observed-generation populate-fn hook-event opts)
-    (do
-      (if #?(:cljs (:sync? opts) :default false)
+  [{:keys [frontend-store cache-lock cache-generation] :as store} observed-generation
+   populate! hook-event opts]
+  (let [populate-fn #?(:cljs (if (:sync? opts) populate!
+                                 (track-fill (::active-fill store) hook-event populate!))
+                       :default populate!)]
+    (if (:await-read-through? opts)
+      (complete-read-through frontend-store cache-lock cache-generation
+                             observed-generation populate-fn hook-event opts)
+      (do
+        (if #?(:cljs (:sync? opts) :default false)
         ;; ClojureScript, synchronous read: the fill takes the lock only if it
         ;; is free and is dropped otherwise (the next miss reads through
         ;; again). A queued fill would hold the lock ahead of later synchronous
         ;; operations, which cannot wait for it and would throw.
-        (go
-          (try
-            (complete-read-through frontend-store cache-lock cache-generation
-                                   observed-generation populate-fn hook-event opts)
-            (catch #?(:clj Exception :cljs js/Error) e
-              (log/debug :konserve/tiered-frontend-populate-failed
-                         {:event hook-event :error e}))))
-        (detached-fill! frontend-store cache-lock cache-generation observed-generation
-                        populate-fn hook-event opts))
+          (go
+            (try
+              (complete-read-through frontend-store cache-lock cache-generation
+                                     observed-generation populate-fn hook-event opts)
+              (catch #?(:clj Exception :cljs js/Error) e
+                (log/debug :konserve/tiered-frontend-populate-failed
+                           {:event hook-event :error e}))))
+          (detached-fill! frontend-store cache-lock cache-generation observed-generation
+                          populate-fn hook-event opts))
       ;; The caller uniformly awaits this function. Deliver an immediate
       ;; completion in ordinary mode while the detached fill continues.
-      (async+sync (:sync? opts) *default-sync-translation* (go-try- true)))))
+        (async+sync (:sync? opts) *default-sync-translation* (go-try- true))))))
 
-(defn ^:private update-frontend-after-backend
-  "Order a frontend mutation after all older read-through cache fills. `keys`
-   are the blobs the mutation touches."
-  [frontend-store keys cache-lock cache-generation update-fn opts]
+(defn ^:private mutate-frontend
+  "Order a frontend mutation after older fills. Supply committed-keys only
+   after a backend commit. A local write must succeed or report contention,
+   never substitute eviction for a write that has yet to land anywhere."
+  [frontend-store committed-keys cache-lock cache-generation update-fn opts]
   ;; lock taken before the `try`, as in `populate-frontend`
   (if (:sync? opts)
     #?(:cljs
@@ -466,11 +464,11 @@
        ;; on the event loop, which cannot run while this does. Advance the
        ;; generation (a fill that has not checked it yet skips its write) and
        ;; evict the key, so the next read goes to the backend. The mutation is
-       ;; not replayed against the frontend: an update function would run
-       ;; against the frontend's value, not the backend's. A fill that already
-       ;; passed its check can still write its older value when it resumes, as
-       ;; before this lock.
-       (if (mutex/try-acquire! cache-lock)
+       ;; not replayed against the frontend. check-fill-contention! rules
+       ;; out an already-running fill of the same key before committing.
+       (if (if committed-keys
+             (mutex/try-acquire! cache-lock)
+             (do (take-cache-lock-sync! cache-lock) true))
          (try
            (swap! cache-generation inc)
            (update-fn)
@@ -478,7 +476,7 @@
              (mutex/release! cache-lock)))
          (do
            (swap! cache-generation inc)
-           (doseq [key keys]
+           (doseq [key committed-keys]
              (-dissoc frontend-store key (frontend-opts opts)))))
        :default
        (do
@@ -526,7 +524,7 @@
               *default-sync-translation*
               (go-try-
                (try
-                 (<?- (update-frontend-after-backend
+                 (<?- (mutate-frontend
                        frontend-store keys cache-lock cache-generation
                        #(dissoc-frontend-keys frontend-store keys opts)
                        opts))
@@ -556,7 +554,49 @@
                    ;; A backend with no whole-value result cannot safely warm the cache.
                    :else (<?- (-dissoc frontend-store key fopts)))))))
 
+(defn- write-tiers
+  "One ordering boundary for EDN, binary and batch writes. A backend commit
+   either populates the frontend with the committed value or evicts it.
+   Local writes acquire the same lock before any write-behind is started."
+  [{:keys [frontend-store backend-store write-policy cache-lock cache-generation] :as store}
+   keys op details write! cache-result! opts]
+  (check-fill-contention! store keys opts)
+  (let [local! #(write! frontend-store (frontend-opts opts))]
+    (async+sync (:sync? opts)
+                *default-sync-translation*
+                (go-try-
+                 (case write-policy
+                   (:frontend-only :write-behind)
+                   (let [result (<?- (mutate-frontend frontend-store nil cache-lock cache-generation local! opts))]
+                     (when (= write-policy :write-behind)
+                       (start-write-behind! op details (receipt opts)
+                                            #(write! backend-store (write-behind-opts opts))))
+                     result)
+
+                   (:write-through :write-around)
+                   (let [result (<?- (write! backend-store opts))
+                         evict! #(invalidate-frontend frontend-store cache-lock cache-generation keys opts)]
+                     (if (or (= write-policy :write-around) (revision-sensitive? opts))
+                       (<?- (evict!))
+                       (try
+                         (<?- (mutate-frontend frontend-store keys cache-lock cache-generation
+                                               (if cache-result! #(cache-result! result local!) local!)
+                                               opts))
+                         (catch #?(:clj Exception :cljs js/Error) e
+                           (log/warn :konserve/tiered-frontend-write-failed
+                                     {:operation op :keys keys :error e})
+                           (<?- (evict!)))))
+                     result))))))
+
 (declare ^:private tiered-store?)
+
+(defn- copy-blob [blob]
+  ;; Streaming backends keep their normal lifetime and buffering contract.
+  ;; Copy before exposing the buffer to a potentially mutating callback.
+  #?(:clj (when (bytes? blob)
+            (aclone ^bytes blob))
+     :cljs (when (instance? js/Uint8Array blob)
+             (js/Uint8Array. blob))))
 
 (defrecord TieredStore [frontend-store backend-store write-policy read-policy locks cache-lock cache-generation config]
   PConditionalWrite
@@ -614,7 +654,7 @@
                    :frontend-only
                    (<?- (-get-meta frontend-store key opts))))))
 
-  (-get-in [_this key-vec not-found opts]
+  (-get-in [this key-vec not-found opts]
     (log/trace :konserve/tiered-get-in {:key-vec key-vec})
     (async+sync (:sync? opts)
                 *default-sync-translation*
@@ -667,7 +707,7 @@
                            ;; read that finds nothing has nothing to warm
                            (when (not= result ::missing)
                              (<?- (start-read-through!
-                                   frontend-store cache-lock cache-generation observed-generation
+                                   this observed-generation
                                    #(-assoc-in frontend-store [k]
                                                (partial meta-update k :edn)
                                                value (frontend-opts opts))
@@ -683,106 +723,32 @@
                      :frontend-only
                      (<?- (-get-in frontend-store key-vec not-found opts)))))))
 
-  (-update-in [_this key-vec meta-up-fn up-fn opts]
+  (-update-in [this key-vec meta-up-fn up-fn opts]
     (log/trace :konserve/tiered-update-in {:key-vec key-vec})
     (check-receipt-policy! write-policy opts)
-    (async+sync (:sync? opts)
-                *default-sync-translation*
-                (go-try-
-                 (case write-policy
-                   :write-through
-                   ;; Write to both stores - backend first for durability
-                   (let [backend-result (<?- (-update-in backend-store key-vec meta-up-fn up-fn opts))]
-                     (if (revision-sensitive? opts)
-                       ;; The backend evaluated `up-fn` against the value whose
-                       ;; revision the caller supplied. Re-running it against a
-                       ;; stale frontend can compute a DIFFERENT value (and runs
-                       ;; caller code twice). Evict the whole blob; the next read
-                       ;; refills it from the authoritative backend.
-                       (<?- (invalidate-frontend frontend-store cache-lock cache-generation [(first key-vec)] opts))
-                       (try
-                         (<?- (update-frontend-after-backend
-                               frontend-store [(first key-vec)] cache-lock cache-generation
-                               #(cache-write-result
-                                 frontend-store read-policy key-vec meta-up-fn backend-result
-                                 (fn [] (-update-in frontend-store key-vec meta-up-fn up-fn (frontend-opts opts)))
-                                 opts)
-                               opts))
-                         (catch #?(:clj Exception :cljs js/Error) e
-                           (log/warn :konserve/tiered-frontend-update-failed {:key key-vec :error e})
-                           (<?- (invalidate-frontend frontend-store cache-lock cache-generation [(first key-vec)] opts)))))
-                     backend-result)
+    (write-tiers this [(first key-vec)] :update-in {:key key-vec}
+                 #(-update-in %1 key-vec meta-up-fn up-fn %2)
+                 #(cache-write-result frontend-store read-policy key-vec meta-up-fn %1 %2 opts)
+                 opts))
 
-                   :write-behind
-                   ;; Write to frontend first, then backend asynchronously (standard write-behind)
-                   (let [frontend-result (<?- (-update-in frontend-store key-vec meta-up-fn up-fn (frontend-opts opts)))]
-                     (start-write-behind!
-                      :update-in {:key key-vec} (receipt opts)
-                      #(-update-in backend-store key-vec meta-up-fn up-fn (write-behind-opts opts)))
-                     frontend-result)
-
-                   :write-around
-                   ;; Write only to backend, invalidate frontend
-                   (let [result (<?- (-update-in backend-store key-vec meta-up-fn up-fn opts))]
-                     (invalidate-frontend! frontend-store (first key-vec) (frontend-opts opts))
-                     result)
-
-                   :frontend-only
-                   ;; Cache mode: write to the frontend only; never touch the backend.
-                   (<?- (-update-in frontend-store key-vec meta-up-fn up-fn (frontend-opts opts)))))))
-
-  (-assoc-in [_this key-vec meta-up-fn val opts]
+  (-assoc-in [this key-vec meta-up-fn val opts]
     (log/trace :konserve/tiered-assoc-in {:key-vec key-vec})
     (check-receipt-policy! write-policy opts)
-    (async+sync (:sync? opts)
-                *default-sync-translation*
-                (go-try-
-                 (case write-policy
-                   :write-through
-                   (let [backend-result (<?- (-assoc-in backend-store key-vec meta-up-fn val opts))]
-                     (if (revision-sensitive? opts)
-                       ;; The frontend is a cache, not a second participant in the
-                       ;; backend's revision stream. Eviction is also correct for a
-                       ;; nested assoc: replaying it against a stale outer value
-                       ;; would preserve fields the backend no longer has.
-                       (<?- (invalidate-frontend frontend-store cache-lock cache-generation [(first key-vec)] opts))
-                       (try
-                         (<?- (update-frontend-after-backend
-                               frontend-store [(first key-vec)] cache-lock cache-generation
-                               #(cache-write-result
-                                 frontend-store read-policy key-vec meta-up-fn backend-result
-                                 (fn [] (-assoc-in frontend-store key-vec meta-up-fn val (frontend-opts opts)))
-                                 opts)
-                               opts))
-                         (catch #?(:clj Exception :cljs js/Error) e
-                           (log/warn :konserve/tiered-frontend-assoc-failed {:key key-vec :error e})
-                           (<?- (invalidate-frontend frontend-store cache-lock cache-generation [(first key-vec)] opts)))))
-                     backend-result)
+    (write-tiers this [(first key-vec)] :assoc-in {:key key-vec}
+                 #(-assoc-in %1 key-vec meta-up-fn val %2)
+                 #(cache-write-result frontend-store read-policy key-vec meta-up-fn %1 %2 opts)
+                 opts))
 
-                   :write-behind
-                   ;; Write to frontend first, then backend asynchronously (standard write-behind)
-                   (let [frontend-result (<?- (-assoc-in frontend-store key-vec meta-up-fn val (frontend-opts opts)))]
-                     (start-write-behind!
-                      :assoc-in {:key key-vec} (receipt opts)
-                      #(-assoc-in backend-store key-vec meta-up-fn val (write-behind-opts opts)))
-                     frontend-result)
-
-                   :write-around
-                   (let [result (<?- (-assoc-in backend-store key-vec meta-up-fn val opts))]
-                     (invalidate-frontend! frontend-store (first key-vec) (frontend-opts opts))
-                     result)
-
-                   :frontend-only
-                   (<?- (-assoc-in frontend-store key-vec meta-up-fn val (frontend-opts opts)))))))
-
-  (-dissoc [_this key opts]
+  (-dissoc [this key opts]
+    (check-fill-contention! this [key] opts)
     (log/trace :konserve/tiered-dissoc {:key key})
     (async+sync (:sync? opts)
                 *default-sync-translation*
                 (go-try-
                  (if (= write-policy :frontend-only)
                    ;; Cache mode: delete from the frontend only; never touch the backend.
-                   (<?- (-dissoc frontend-store key opts))
+                   (<?- (mutate-frontend frontend-store nil cache-lock cache-generation
+                                         #(-dissoc frontend-store key opts) opts))
                    ;; Otherwise the backend first, then the frontend under the
                    ;; cache lock: a read-through fill that read the key before
                    ;; this delete must not put it back into the frontend.
@@ -791,7 +757,7 @@
                      backend-result)))))
 
   PBinaryKeyValueStore
-  (-bget [_this key locked-cb opts]
+  (-bget [this key locked-cb opts]
     (log/trace :konserve/tiered-bget {:key key})
     (async+sync (:sync? opts)
                 *default-sync-translation*
@@ -800,12 +766,25 @@
                    :frontend-first
                    (if (<?- (-exists? frontend-store key opts))
                      (<?- (-bget frontend-store key locked-cb opts))
-                     (<?- (-bget backend-store key locked-cb opts)))
+                     (let [generation @cache-generation
+                           captured (volatile! nil)
+                           capture (fn [handle]
+                                     (vreset! captured (copy-blob (:blob handle)))
+                                     (locked-cb handle))
+                           result (<?- (-bget backend-store key capture opts))]
+                       (when-let [bytes @captured]
+                         (<?- (start-read-through!
+                               this generation
+                               #(-bassoc frontend-store key (partial meta-update key :binary)
+                                         bytes (frontend-opts opts))
+                               {:api-op :bassoc :key key :value bytes}
+                               opts)))
+                       result))
 
                    :frontend-only
                    (<?- (-bget frontend-store key locked-cb opts))))))
 
-  (-bassoc [_this key meta-up-fn val opts]
+  (-bassoc [this key meta-up-fn val opts]
     (log/trace :konserve/tiered-bassoc {:key key})
     (check-receipt-policy! write-policy opts)
     ;; Materialize ONCE, before fanning out. Both tiers receive the same `val`,
@@ -814,33 +793,8 @@
     ;; input, so this is the only place that can honour that for a two-tier
     ;; write.
     (let [val #?(:clj (nio/blob->bytes val) :cljs val)]
-      (async+sync (:sync? opts)
-                  *default-sync-translation*
-                  (go-try-
-                   (case write-policy
-                     :write-through
-                     (let [backend-result (<?- (-bassoc backend-store key meta-up-fn val opts))]
-                       (try
-                         (<?- (-bassoc frontend-store key meta-up-fn val opts))
-                         (catch #?(:clj Exception :cljs js/Error) e
-                           (log/warn :konserve/tiered-frontend-bassoc-failed {:key key :error e})))
-                       backend-result)
-
-                     :write-behind
-                   ;; Write to frontend first, then backend asynchronously (standard write-behind)
-                     (let [frontend-result (<?- (-bassoc frontend-store key meta-up-fn val (frontend-opts opts)))]
-                       (start-write-behind!
-                        :bassoc {:key key} (receipt opts)
-                        #(-bassoc backend-store key meta-up-fn val (write-behind-opts opts)))
-                       frontend-result)
-
-                     :write-around
-                     (let [result (<?- (-bassoc backend-store key meta-up-fn val opts))]
-                       (invalidate-frontend! frontend-store key opts)
-                       result)
-
-                     :frontend-only
-                     (<?- (-bassoc frontend-store key meta-up-fn val opts)))))))
+      (write-tiers this [key] :bassoc {:key key}
+                   #(-bassoc %1 key meta-up-fn val %2) nil opts)))
 
   PAssocSerializers
   (-assoc-serializers [this serializers]
@@ -879,7 +833,7 @@
          (multi-key-capable? backend-store)))
 
   PMultiKeyEDNValueStore
-  (-multi-assoc [_this kvs meta-up-fn opts]
+  (-multi-assoc [this kvs meta-up-fn opts]
     (log/trace :konserve/tiered-multi-assoc {:key-count (count kvs)})
     (check-receipt-policy! write-policy opts)
     (when-not (and (multi-key-capable? frontend-store)
@@ -887,44 +841,12 @@
       (throw (ex-info "Both stores must support multi-key operations for tiered multi-assoc"
                       {:frontend-supports (multi-key-capable? frontend-store)
                        :backend-supports (multi-key-capable? backend-store)})))
-    (async+sync (:sync? opts)
-                *default-sync-translation*
-                (go-try-
-                 (case write-policy
-                   :write-through
-                   ;; As `-assoc-in`: the frontend write is ordered after older
-                   ;; read-through fills, which could otherwise write the
-                   ;; values they read before this write over it.
-                   (let [backend-result (<?- (-multi-assoc backend-store kvs meta-up-fn opts))
-                         ks (vec (kv-keys kvs))]
-                     (try
-                       (<?- (update-frontend-after-backend
-                             frontend-store ks cache-lock cache-generation
-                             #(-multi-assoc frontend-store kvs meta-up-fn (frontend-opts opts))
-                             opts))
-                       (catch #?(:clj Exception :cljs js/Error) e
-                         (log/warn :konserve/tiered-frontend-multi-assoc-failed {:kvs-keys ks :error e})
-                         (<?- (invalidate-frontend frontend-store cache-lock cache-generation ks opts))))
-                     backend-result)
+    (let [ks (vec (kv-keys kvs))]
+      (write-tiers this ks :multi-assoc {:kvs-keys ks}
+                   #(-multi-assoc %1 kvs meta-up-fn %2) nil opts)))
 
-                   :write-behind
-                   ;; Write to frontend first, then backend asynchronously (standard write-behind)
-                   (let [frontend-result (<?- (-multi-assoc frontend-store kvs meta-up-fn (frontend-opts opts)))]
-                     (start-write-behind!
-                      :multi-assoc {:kvs-keys (kv-keys kvs)} (receipt opts)
-                      #(-multi-assoc backend-store kvs meta-up-fn (write-behind-opts opts)))
-                     frontend-result)
-
-                   :write-around
-                   (let [result (<?- (-multi-assoc backend-store kvs meta-up-fn opts))]
-                     ;; Invalidate all affected keys from frontend
-                     (invalidate-frontend-keys! frontend-store (kv-keys kvs) opts)
-                     result)
-
-                   :frontend-only
-                   (<?- (-multi-assoc frontend-store kvs meta-up-fn opts))))))
-
-  (-multi-dissoc [_this keys-to-remove opts]
+  (-multi-dissoc [this keys-to-remove opts]
+    (check-fill-contention! this keys-to-remove opts)
     (log/trace :konserve/tiered-multi-dissoc {:key-count (count keys-to-remove)})
     (when-not (and (multi-key-capable? frontend-store)
                    (multi-key-capable? backend-store))
@@ -936,13 +858,14 @@
                 (go-try-
                  (if (= write-policy :frontend-only)
                    ;; Cache mode: delete from the frontend only; never touch the backend.
-                   (<?- (-multi-dissoc frontend-store keys-to-remove opts))
+                   (<?- (mutate-frontend frontend-store nil cache-lock cache-generation
+                                         #(-multi-dissoc frontend-store keys-to-remove opts) opts))
                    ;; As `-dissoc`, keeping the frontend's atomic batch: a
                    ;; concurrent `multi-get` sees all keys deleted or none.
                    (let [backend-result (<?- (-multi-dissoc backend-store keys-to-remove opts))
                          ks (vec keys-to-remove)]
                      (try
-                       (<?- (update-frontend-after-backend
+                       (<?- (mutate-frontend
                              frontend-store ks cache-lock cache-generation
                              #(-multi-dissoc frontend-store ks (frontend-opts opts))
                              opts))
@@ -951,7 +874,7 @@
                          (<?- (invalidate-frontend frontend-store cache-lock cache-generation ks opts))))
                      backend-result)))))
 
-  (-multi-get [_this keys opts]
+  (-multi-get [this keys opts]
     (log/trace :konserve/tiered-multi-get {:key-count (count keys)})
     (when-not (and (multi-key-capable? frontend-store)
                    (multi-key-capable? backend-store))
@@ -972,7 +895,7 @@
                              backend-result (<?- (-multi-get backend-store missing-keys opts))]
                          (when (seq backend-result)
                            (<?- (start-read-through!
-                                 frontend-store cache-lock cache-generation observed-generation
+                                 this observed-generation
                                  #(-multi-assoc frontend-store backend-result meta-update
                                                 (frontend-opts opts))
                                  {:api-op :multi-assoc :kvs backend-result}
@@ -1009,7 +932,9 @@
    - :write-around   Write only to backend, invalidate frontend (bypass cache)
 
    Read policies:
-   - :frontend-first Check frontend first, fallback to backend (populates frontend)
+   - :frontend-first Check frontend first, fallback to backend. EDN and
+     materialized byte-array :blob reads populate the frontend. Streaming
+     handles pass through without buffering or changing their lifetime.
    - :frontend-only  Only read from frontend."
   [frontend-store backend-store & {:keys [write-policy read-policy opts]
                                    :or {write-policy :write-through
@@ -1029,5 +954,6 @@
                 :locks (atom {})
                 :cache-lock (make-cache-lock)
                 :cache-generation (atom 0)
+                #?@(:cljs [::active-fill (volatile! nil)])
                 :config params})]
     (if (:sync? opts) store (go store))))
