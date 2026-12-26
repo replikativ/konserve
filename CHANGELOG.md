@@ -5,6 +5,13 @@ All notable, user-visible changes to konserve are documented here.
 ## 0.9
 
 ### Added
+- **CBOR writes are checked.** A value written by the boring serializer is
+  decoded and compared with the value before the blob is stored
+  (`konserve.serializers/*verify-boring-writes*`, default true), as zstd frames
+  already are. An error of the codec then fails the write with
+  `:boring/verification-failed` and leaves the previous value in place. It costs
+  about as much as the encoding. A write handler of a custom type runs twice and
+  must return the same for the same value.
 - **Clojurific.** The memory store, the Node filestore and the Boring
   serializer run on [Clojurific](https://github.com/WhimsicalCode/clojurific)'s
   native Node ES modules, checked in CI by `bin/test-clojurific`. See
