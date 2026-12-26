@@ -2,6 +2,7 @@
   (:require #?@(:jolt [] :clj [[clj-cbor.core :as cbor]
                                [clj-cbor.tags.clojure :as cbor-tags]])
             [boring.core :as boring]
+            [boring.verify :as verify]
             [clojure.string :as str]
             #?(:jolt [konserve.impl.jolt-fressian :as jf] :clj [clojure.data.fressian :as fress] :cljs [fress.api :as fress])
             [konserve.protocols :refer [PStoreSerializer]]
@@ -299,6 +300,19 @@
                                   (cons {:base base :src h :reg reg} es)))))
         reg))))
 
+(def ^:dynamic *verify-boring-writes*
+  "Whether a value written as CBOR is read back and compared with the value
+  before the blob is stored (default true). An error of the codec then fails the
+  write with `:boring/verification-failed`, with the previous value still in
+  place, instead of losing data at the next read.
+
+  Custom types are compared by what their write handler makes of them, which
+  runs once more. Read handlers do not run, so an error in one is not found; see
+  `boring.verify/verify!`. It costs about as much as the encoding itself. Change
+  it process-wide with alter-var-root; a binding does not reach konserve's
+  asynchronous write path."
+  true)
+
 (defrecord BoringSerializer [registry encode-opts cache]
   #?@(:cljs (INamed
              (-name [_] "BoringSerializer")
@@ -313,39 +327,34 @@
     ;; boring carries the type natively, so nothing here needs them; they are
     ;; accepted and ignored rather than rejected, because byte 2 REJECTING them
     ;; is precisely why it was unusable.
-    (let [opts (assoc encode-opts :registry registry)]
-      (if (indexing? opts)
-        ;; `encode-indexed` ON BOTH PLATFORMS, which used to be `write-indexed!`
-        ;; on the JVM. The reason given for that -- "`encode-indexed` builds the
-        ;; whole array and then WALKS it to derive the index, two passes and two
-        ;; copies" -- has not been true since boring consolidated its builders:
-        ;; `encode-indexed` IS `write-indexed!` into a ByteArrayOutputStream,
-        ;; and it captures nodes from the writer exactly the same way. There was
-        ;; no second pass left to avoid, and this store stages into a
-        ;; ByteArrayOutputStream regardless, so nothing was being streamed.
-        ;;
-        ;; What the buffered entry point can do that the streaming one cannot is
-        ;; DECLINE AN INDEX FRAME THAT DESCRIBES NOTHING. An indexed write seals
-        ;; a frame whenever it opens a stringref namespace, even with no
-        ;; container worth a node, because "namespace with no pointer table" has
-        ;; to keep meaning one thing for `boring.nav`. On a large value that is
-        ;; noise; on the small values a KV store is mostly made of it is the
-        ;; whole file -- `{:a 1}` came out at 50 bytes here against 7. Measured
-        ;; over 20 konserve-shaped values, 3195 bytes against 2514, 21% smaller.
-        #?(:clj  (.write ^java.io.OutputStream output-stream
-                         ^bytes (boring/encode-indexed val opts))
-           :cljs (boring/encode-indexed val opts))
-        #?(:clj  (.write ^java.io.OutputStream output-stream ^bytes (boring/encode val opts))
-           :cljs (boring/encode val opts))))))
+    ;; `encode-indexed` ON BOTH PLATFORMS, which used to be `write-indexed!`
+    ;; on the JVM. The reason given for that -- "`encode-indexed` builds the
+    ;; whole array and then WALKS it to derive the index, two passes and two
+    ;; copies" -- has not been true since boring consolidated its builders:
+    ;; `encode-indexed` IS `write-indexed!` into a ByteArrayOutputStream,
+    ;; and it captures nodes from the writer exactly the same way. There was
+    ;; no second pass left to avoid, and this store stages into a
+    ;; ByteArrayOutputStream regardless, so nothing was being streamed.
+    ;;
+    ;; What the buffered entry point can do that the streaming one cannot is
+    ;; DECLINE AN INDEX FRAME THAT DESCRIBES NOTHING. An indexed write seals
+    ;; a frame whenever it opens a stringref namespace, even with no
+    ;; container worth a node, because "namespace with no pointer table" has
+    ;; to keep meaning one thing for `boring.nav`. On a large value that is
+    ;; noise; on the small values a KV store is mostly made of it is the
+    ;; whole file -- `{:a 1}` came out at 50 bytes here against 7. Measured
+    ;; over 20 konserve-shaped values, 3195 bytes against 2514, 21% smaller.
+    (let [opts (assoc encode-opts :registry registry)
+          bs (if (indexing? opts) (boring/encode-indexed val opts) (boring/encode val opts))]
+      (when *verify-boring-writes* (verify/verify! bs val opts))
+      #?(:clj (.write ^java.io.OutputStream output-stream ^bytes bs)
+         :cljs bs))))
 
 (defn boring-serializer
   "A portable CBOR serializer backed by boring.
 
-  **BETA. Not yet recommended for production stores.** The codec itself is
-  well covered, but its use as konserve's STORE serializer has not been
-  exercised at scale or over a long-lived store, and byte 3 has not carried
-  real data through an upgrade cycle. Fressian (byte 1) remains the default
-  and the tested choice. Try this on data you can regenerate.
+  Each value is decoded and compared before it is stored, see
+  `*verify-boring-writes*`. Fressian (byte 1) remains the default.
 
   `opts` are boring's encode options; `:shapes true` is worth enabling for
   stores holding many same-shaped maps -- it strips repeated keys and was

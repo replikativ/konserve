@@ -155,6 +155,36 @@
 ;; boring's own cross-platform golden corpus.
 ;; ---------------------------------------------------------------------------
 
+(deftype Broken [])
+
+(def ^:private broken-serializer
+  "Writes a Broken as a decimal without its two parts, which nothing can read."
+  (ser/boring-serializer (boring/register-tag (boring/tag-registry) 4 Broken (fn [_] "x") nil)))
+
+(defn- write-failure [v]
+  (try (p/-serialize broken-serializer #?(:clj (ByteArrayOutputStream.) :cljs nil) (atom {}) v)
+       nil
+       (catch #?(:clj Exception :cljs :default) e (:type (ex-data e)))))
+
+(deftest cbor-writes-are-verified
+  (testing "bytes that do not hold the value fail the write; the switch turns it off"
+    (is (true? ser/*verify-boring-writes*) "on by default")
+    (is (= :boring/verification-failed (write-failure {:a (->Broken)})))
+    (is (nil? (write-failure {:a 1})))
+    (is (nil? (binding [ser/*verify-boring-writes* false] (write-failure {:a (->Broken)}))))))
+
+#?(:jolt nil
+   :clj
+   (deftest a-write-that-fails-verification-keeps-the-previous-value
+     (let [path (str (System/getProperty "java.io.tmpdir") "/konserve-verify-" (random-uuid))
+           store (connect-fs-store path :opts {:sync? true} :default-serializer :BoringSerializer
+                                   :serializers {:BoringSerializer broken-serializer})]
+       (try
+         (k/assoc store :k "good" {:sync? true})
+         (is (thrown? Exception (k/assoc store :k (->Broken) {:sync? true})))
+         (is (= "good" (k/get store :k nil {:sync? true})))
+         (finally (delete-store path))))))
+
 #?(:clj
    (deftest filestore-writes-serializer-byte-3
      (testing "the serializer id lands in the blob header, so a store written

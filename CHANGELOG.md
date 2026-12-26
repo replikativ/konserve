@@ -5,6 +5,13 @@ All notable, user-visible changes to konserve are documented here.
 ## 0.9
 
 ### Added
+- **CBOR writes are checked.** A value written by the boring serializer is
+  decoded and compared with the value before the blob is stored
+  (`konserve.serializers/*verify-boring-writes*`, default true), as zstd frames
+  already are. An error of the codec then fails the write with
+  `:boring/verification-failed` and leaves the previous value in place. It costs
+  about as much as the encoding. A write handler of a custom type runs twice and
+  must return the same for the same value.
 - **Clojurific.** The memory store, the Node filestore and the Boring
   serializer run on [Clojurific](https://github.com/WhimsicalCode/clojurific)'s
   native Node ES modules, checked in CI by `bin/test-clojurific`. See
@@ -69,6 +76,12 @@ All notable, user-visible changes to konserve are documented here.
   still targets Java 7. A consumer that excludes or pins `org.lz4/lz4-java`
   should switch the coordinate, or both jars end up on the classpath.
 - clojure 1.12.7, hasch 0.4.104, superv.async 0.3.56.
+- **boring 0.1.45** (from 0.1.42). In stores that write CBOR, a
+  `java.time.Instant` comes back as an `Instant` instead of a `Date` cut to
+  milliseconds, and keywords and symbols with a slash in the namespace keep
+  their two parts. Both have new names in the format, which an older boring
+  returns as tagged data, so upgrade readers before writers. Values that would
+  come back changed or unreadable are refused.
 - **boring 0.1.42** (from 0.1.35). The JVM codec writes the same bytes; the
   releases in between bring boring to Jolt. Boring stores written on Jolt now
   hold every value type the JVM writes, doubles included, with the JVM's
