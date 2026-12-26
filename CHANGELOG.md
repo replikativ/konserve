@@ -76,6 +76,12 @@ All notable, user-visible changes to konserve are documented here.
   still targets Java 7. A consumer that excludes or pins `org.lz4/lz4-java`
   should switch the coordinate, or both jars end up on the classpath.
 - clojure 1.12.7, hasch 0.4.104, superv.async 0.3.56.
+- **boring 0.1.45** (from 0.1.42). In stores that write CBOR, a
+  `java.time.Instant` comes back as an `Instant` instead of a `Date` cut to
+  milliseconds, and keywords and symbols with a slash in the namespace keep
+  their two parts. Both have new names in the format, which an older boring
+  returns as tagged data, so upgrade readers before writers. Values that would
+  come back changed or unreadable are refused.
 - **boring 0.1.42** (from 0.1.35). The JVM codec writes the same bytes; the
   releases in between bring boring to Jolt. Boring stores written on Jolt now
   hold every value type the JVM writes, doubles included, with the JVM's
