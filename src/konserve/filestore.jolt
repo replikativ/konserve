@@ -9,6 +9,7 @@
            [java.util.concurrent.locks ReentrantLock]))
 
 (def ^:private writable (into-array OpenOption [StandardOpenOption/WRITE StandardOpenOption/CREATE]))
+(def ^:private existing (into-array OpenOption [StandardOpenOption/WRITE]))
 (def ^:private replace-options (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
 (def ^:private stripes (vec (repeatedly 64 #(ReentrantLock.))))
 
@@ -47,16 +48,19 @@
     (.seek file (+ l/header-size size))
     (.write file bs)))
 
-(defn- open-blob [base k]
+(defn- open-blob [base k must-exist?]
   ;; Group the data, staging and CAS paths for a key. POSIX record locks may
   ;; be released by closing another descriptor for the same inode in-process.
   (let [guard (nth stripes (mod (hash (first (.split k "\\."))) (count stripes)))
         f (File. base k)]
     (.lock guard)
-    (try (let [channel (FileChannel/open (.toPath f) writable)]
-           (try (->Blob (RandomAccessFile. f "rw") channel guard)
+    ;; `must-exist?`: for reading only, and neither open may create the file
+    (try (let [channel (FileChannel/open (.toPath f) (if must-exist? existing writable))]
+           (try (->Blob (RandomAccessFile. f (if must-exist? "r" "rw")) channel guard)
                 (catch Throwable e (.close channel) (throw e))))
-         (catch Throwable e (.unlock guard) (throw e)))))
+         (catch Throwable e
+           (.unlock guard)
+           (throw (if (and must-exist? (not (.exists f))) (l/store-key-not-found-ex k) e))))))
 
 (defn- delete-directory! [base]
   (let [dir (File. base)
@@ -73,11 +77,7 @@
   p/PConditionalWrite
   (-conditional-write-domain [_] :machine)
   l/PBackingStore
-  (-create-blob [_ k env]
-    (sync! env)
-    (when (and (:must-exist? env) (not (.exists (File. base k))))
-      (throw (l/store-key-not-found-ex k)))
-    (open-blob base k))
+  (-create-blob [_ k env] (sync! env) (open-blob base k (:must-exist? env)))
   (-blob-exists? [_ k env] (sync! env) (.exists (File. base k)))
   (-delete-blob [_ k env] (sync! env) (Files/deleteIfExists (.toPath (File. base k))))
   (-migratable [_ _ _ _] nil)

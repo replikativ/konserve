@@ -644,7 +644,14 @@
                 (not exists?) false
                 self-fenced?  (do (<?- (layout/-delete-blob-if-unchanged backing store-key env))
                                   true)
-                :else         (<?- (delete-blob-once! (:sync? env) backing store-key env on-error))))
+                :else
+                (try
+                  (<?- (delete-blob-once! (:sync? env) backing store-key env on-error))
+                  (catch #?(:clj Exception :cljs js/Error) e
+                    ;; without a sidecar another process can have deleted it since
+                    (when-not (<?- (-blob-exists? backing store-key env))
+                      (check-revision! key expected-revision false nil))
+                    (throw e)))))
             (finally
               (when cas-lock (<?- (-release cas-lock env))))))
         (finally

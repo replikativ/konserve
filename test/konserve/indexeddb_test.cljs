@@ -803,7 +803,9 @@
                       ["a delete and re-create" #(go (<! (k/dissoc b :k)) (<! (k/assoc b :k 2)))]]]
                (testing label
                  (<! (k/assoc a :k 1))
-                 (is (mismatch? (<! (delete-across interleave))))
+                 (let [e (<! (delete-across interleave))]
+                   (is (mismatch? e))
+                   (is (not= k/absent (:actual (ex-data e)))))
                  (is (= 2 (<! (k/get a :k))) "the other tab's value stands")))
              (testing "a delete: the rejection says that the key is gone"
                (let [e (<! (delete-across #(k/dissoc b :k)))]

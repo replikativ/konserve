@@ -227,12 +227,17 @@
                  (if (= observed (.-result token-req))
                    (do (.delete os key)
                        (.delete os (fence-key key)))
-                   (reject! (ex-info "Conditional delete rejected: the stored revision is not the expected one."
-                                     (cond-> {:type     :konserve/revision-mismatch
-                                              :key      logical-key
-                                              :expected expected}
-                                       (undefined? (.-result token-req))
-                                       (assoc :actual defaults/absent))))))))))))
+                   ;; no token does not mean no key: it can have been created
+                   ;; anew, by an unconditional write
+                   (let [exists-req (.getKey os key)]
+                     (set! (.-onsuccess exists-req)
+                           (fn [_]
+                             (reject! (ex-info "Conditional delete rejected: the stored revision is not the expected one."
+                                               (cond-> {:type     :konserve/revision-mismatch
+                                                        :key      logical-key
+                                                        :expected expected}
+                                                 (undefined? (.-result exists-req))
+                                                 (assoc :actual defaults/absent)))))))))))))))
 
 (defn- read-fenced-blob
   "The value at `key` and its fence token, from ONE readwrite transaction —

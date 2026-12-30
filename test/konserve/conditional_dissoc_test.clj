@@ -57,36 +57,45 @@
           (is (true? (k/dissoc store :a (assoc opts :expected-revision listed))))
           (is (= (inc n) (sidecars dir))))))))
 
-(defrecord ProbedBacking [inner after-probe]
+(defrecord HookedBacking [inner hook]
   p/PConditionalWrite
   (-conditional-write-domain [_] (p/-conditional-write-domain inner)))
 
-(extend ProbedBacking
+;; Every method calls the inner backing, and `(hook method :before/:after store-key)` around it.
+(extend HookedBacking
   layout/PBackingStore
   (into {}
         (map (fn [method]
-               [method (fn [{:keys [inner after-probe]} & args]
+               [method (fn [{:keys [inner hook]} & args]
+                         (hook method :before (first args))
                          (let [answer (apply @(ns-resolve 'konserve.impl.storage-layout (symbol (name method)))
                                              inner args)]
-                           (when (= :-blob-exists? method) (after-probe (first args)))
+                           (hook method :after (first args))
                            answer))]))
         (keys (:sigs layout/PBackingStore))))
 
-(deftest a-key-that-another-handle-deletes-leaves-no-empty-blob
-  (testing "opening a file creates it, so the read of a sweep must not"
-    (doseq [sync? [true false]]
+(deftest a-key-that-another-handle-deletes-during-a-sweep
+  (doseq [sync? [true false]
+          moment [;; opening a file creates it, so the read of a sweep must not
+                  [:-blob-exists? :after]
+                  ;; it is deleted twice
+                  [:-delete-blob :before]]]
+    (testing [sync? moment]
       (with-fs-store
         (fn [dir a]
           (k/assoc a :k 1 opts)
           (Thread/sleep 5)
           (let [b (connect-fs-store dir :opts opts)
                 delete (delay (k/dissoc b :k opts))
-                a (update a :backing ->ProbedBacking
-                          #(when (= % (defaults/key->store-key :k)) @delete))
+                a (update a :backing ->HookedBacking
+                          (fn [method when* store-key]
+                            (when (and (= moment [method when*])
+                                       (= store-key (defaults/key->store-key :k)))
+                              @delete)))
                 swept (gc/sweep! a #{} (utils/now) 1000 {:sync? sync?})]
             (is (= #{:k} (if sync? swept (<!! swept))))
             (is (realized? delete))
-            (is (= [] (remove #(.isDirectory ^java.io.File %) (file-seq (io/file dir)))))))))))
+            (is (= [] (remove #(.isDirectory ^java.io.File %) (file-seq (io/file dir)))) "no empty file")))))))
 
 (deftest a-delete-and-a-write-of-another-handle-are-ordered
   (testing "whichever comes first, the value written stays: a delete that comes
