@@ -89,12 +89,17 @@
                      (kc/assoc store :conflict-k {:v :lost} (assoc opts :expected-revision stale))))
         (is (= {:v :moved} (kc/get store :conflict-k nil opts))
             "the rejected write must have dropped the stale entry"))
-      ;; `konserve.core/dissoc` refuses this; the cached twin used to DELETE.
-      (kc/assoc store :refuse-k 1 opts)
-      (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
-                   (kc/dissoc store :refuse-k (assoc opts :expected-revision :anything))))
-      (is (= 1 (kc/get store :refuse-k nil opts))
-          "and must not have removed the key on the way out"))))
+      ;; the same for a delete, whether it is rejected or refused
+      (kc/assoc store :stale-k 1 opts)
+      (let [stale (k/revision store :stale-k opts)]
+        (k/assoc store :stale-k 2 opts)
+        (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
+                     (kc/dissoc store :stale-k (assoc opts :expected-revision stale))))
+        (when (k/conditional-dissoc? store)
+          (is (= 2 (kc/get store :stale-k nil opts)) "kept, and the stale entry dropped")
+          (is (true? (kc/dissoc store :stale-k
+                                (assoc opts :expected-revision (k/revision store :stale-k opts)))))
+          (is (nil? (kc/get store :stale-k nil opts))))))))
 
 (defn test-cached-PKeyIterable-async [store]
   (go

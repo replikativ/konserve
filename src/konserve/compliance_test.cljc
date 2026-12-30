@@ -12,6 +12,46 @@
 #_(:clj (defn exception? [thing]
           (instance? Throwable thing)))
 
+(defn- conditional-dissoc-compliance
+  "`:expected-revision` on `dissoc`: the key goes only while it holds the
+   revision. A store may fence its writes and refuse this; it must not delete."
+  [store opts <!! rejected? error-type]
+  (let [k*   (keyword (str "cas-dissoc-" (if (:sync? opts) "sync" "async")))
+        gone (keyword (str (name k*) "-never"))]
+    (<!! (k/assoc store k* {:v 1} opts))
+    (if-not (k/conditional-dissoc? store)
+      (testing "a store that cannot make a delete conditional REFUSES"
+        (is (= :konserve/conditional-write-unsupported
+               (error-type #(k/dissoc store k* (assoc opts :expected-revision
+                                                      (<!! (k/revision store k* opts)))))))
+        (is (= {:v 1} (<!! (k/get store k* nil opts))) "and deletes nothing"))
+      (testing "conditional deletes"
+        (let [r0 (<!! (k/revision store k* opts))]
+          (<!! (k/assoc store k* {:v 2} opts))
+          (is (rejected? #(k/dissoc store k* (assoc opts :expected-revision r0)))
+              "the key was written since")
+          (is (rejected? #(k/dissoc store k* (assoc opts :expected-revision k/absent)))
+              "absent does not match an entry")
+          (is (= :konserve/invalid-expected-revision
+                 (error-type #(k/dissoc store k* (assoc opts :expected-revision nil)))))
+          (is (= {:v 2} (<!! (k/get store k* nil opts))) "a rejected delete deletes nothing")
+          (let [r1 (<!! (k/revision store k* opts))]
+            (is (true? (<!! (k/dissoc store k* (assoc opts :expected-revision r1)))))
+            (is (false? (<!! (k/exists? store k* opts))))
+            (is (rejected? #(k/dissoc store k* (assoc opts :expected-revision r1)))
+                "the entry is gone")
+            (is (rejected? #(k/assoc store k* {:v :lost} (assoc opts :expected-revision r1)))
+                "and a write fenced on it is rejected")
+            (<!! (k/assoc store k* {:v 3} (assoc opts :expected-revision k/absent)))
+            (is (rejected? #(k/dissoc store k* (assoc opts :expected-revision r1)))
+                "a key that was created anew is not the one that was read")
+            (is (= {:v 3} (<!! (k/get store k* nil opts))))))
+        (is (false? (<!! (k/dissoc store gone (assoc opts :expected-revision k/absent)))))
+        (is (rejected? #(k/dissoc store gone (assoc opts :expected-revision "a-token"))))
+        (is (false? (<!! (k/exists? store gone opts))) "a rejection leaves no trace")
+        (is (not (contains? (set (map :key (<!! (k/keys store opts)))) gone)))))
+    (<!! (k/dissoc store k* opts))))
+
 (defn conditional-write-compliance-test
   "The `:expected-revision` contract, for any backend that claims to support it.
 
@@ -211,6 +251,8 @@
                       (str "not even against itself: " (pr-str stored)))))
               (is (= {:v :kept} (<!! (k/get store bk nil opts))) "and nothing was written")
               (<!! (k/dissoc store bk opts)))))
+
+        (conditional-dissoc-compliance store opts <!! rejected? error-type)
 
         (testing "multi-assoc refuses to be made conditional"
           (when (utils/multi-key-capable? store)
@@ -562,6 +604,35 @@
         (is (= {:v :kept} (<! (k/get store bk nil))) "and nothing was written")
         (<! (k/dissoc store bk))))))
 
+(defn- async-conditional-dissoc
+  "See `conditional-dissoc-compliance`."
+  [store rejected? settle refused-as?]
+  (go
+    (<! (k/assoc store :cas-async-del {:v 1}))
+    (let [r0 (<! (k/revision store :cas-async-del))
+          del #(settle (fn [] (k/dissoc store %1 {:expected-revision %2})))]
+      (if-not (k/conditional-dissoc? store)
+        (do (is (refused-as? :konserve/conditional-write-unsupported (<! (del :cas-async-del r0))))
+            (is (= {:v 1} (<! (k/get store :cas-async-del nil))) "a refused delete deletes nothing"))
+        (do
+          (<! (k/assoc store :cas-async-del {:v 2}))
+          (is (rejected? (<! (del :cas-async-del r0))) "the key was written since")
+          (is (rejected? (<! (del :cas-async-del k/absent))) "absent does not match an entry")
+          (is (refused-as? :konserve/invalid-expected-revision (<! (del :cas-async-del nil))))
+          (is (= {:v 2} (<! (k/get store :cas-async-del nil))) "a rejected delete deletes nothing")
+          (let [r1 (<! (k/revision store :cas-async-del))]
+            (is (true? (<! (del :cas-async-del r1))))
+            (is (false? (<! (k/exists? store :cas-async-del))))
+            (is (rejected? (<! (del :cas-async-del r1))) "the entry is gone")
+            (<! (k/assoc store :cas-async-del {:v 3} {:expected-revision k/absent}))
+            (is (rejected? (<! (del :cas-async-del r1)))
+                "a key that was created anew is not the one that was read")
+            (is (= {:v 3} (<! (k/get store :cas-async-del nil)))))
+          (is (false? (<! (del :cas-async-never k/absent))))
+          (is (rejected? (<! (del :cas-async-never "a-token"))))
+          (is (false? (<! (k/exists? store :cas-async-never))) "a rejection leaves no trace"))))
+    (<! (k/dissoc store :cas-async-del))))
+
 (defn async-conditional-write-compliance-test
   "The `:expected-revision` contract for ASYNC-ONLY backends. Returns a channel.
 
@@ -650,6 +721,7 @@
           (is (= {:v 4} (<! (k/get store :cas-async nil))) ":expected-revision false wrote nothing")
           (is (false? (<! (k/exists? store :cas-async-false))))
           (<! (async-revision-hygiene store rejected? settle refused-as?))
+          (<! (async-conditional-dissoc store rejected? settle refused-as?))
 
           ;; See the sync arm: a backing's own bookkeeping must not be read back
           ;; as a value, or `k/keys` and the GC that walks it break permanently.

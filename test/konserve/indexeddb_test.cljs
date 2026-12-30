@@ -7,7 +7,8 @@
             [konserve.core :as k]
             [konserve.impl.defaults :as defaults]
             [konserve.tiered :as tiered]
-            [konserve.utils :refer [multi-key-capable?]]
+            [konserve.gc :as gc]
+            [konserve.utils :as utils :refer [multi-key-capable?]]
             [konserve.indexeddb :as idb]
             [konserve.impl.storage-layout :as layout :refer [PReadMissSafe]]
             [konserve.protocols :as p]
@@ -778,6 +779,44 @@
                  (is (= (:observed op2) @(:fence-cell (:env op2)))
                      "the first write left the second's observation alone")
                  (is (mismatch? (<! (fenced-put a :k op2))) "the second is rejected")))
+             (<! (close-handles db-name a b))
+             (done)))))
+
+(deftest ^:browser conditional-delete-window-test
+  ;; The same seam for a delete: between konserve's read of the revision and
+  ;; the transaction that deletes, another tab writes.
+  (async done
+         (go
+           (let [db-name "conditional-delete-window-test"
+                 [a b] (<! (fresh-handles db-name))
+                 delete-across
+                 (fn [interleave]
+                   (go (let [{:keys [env]} (<! (fenced-read a :k))]
+                         (<! (interleave))
+                         (<! (layout/-delete-blob-if-unchanged (:backing a) (defaults/key->store-key :k) env)))))]
+             (<! (k/assoc a :k 1))
+             (is (nil? (<! (delete-across #(go nil)))) "nothing in between: the key goes")
+             (is (= ::absent (<! (k/get a :k ::absent))))
+             (is (= #{} (<! (raw-keys a))) "and its fence record with it")
+             (doseq [[label interleave]
+                     [["a write" #(k/assoc b :k 2)]
+                      ["a delete and re-create" #(go (<! (k/dissoc b :k)) (<! (k/assoc b :k 2)))]]]
+               (testing label
+                 (<! (k/assoc a :k 1))
+                 (let [e (<! (delete-across interleave))]
+                   (is (mismatch? e))
+                   (is (not= k/absent (:actual (ex-data e)))))
+                 (is (= 2 (<! (k/get a :k))) "the other tab's value stands")))
+             (testing "a delete: the rejection says that the key is gone"
+               (let [e (<! (delete-across #(k/dissoc b :k)))]
+                 (is (mismatch? e))
+                 (is (= k/absent (:actual (ex-data e)))))
+               (<! (k/assoc a :k 2)))
+             (testing "a sweep leaves no fence records behind"
+               (doseq [i (range 5)] (<! (k/assoc a i i)))
+               (<! (timeout 10))
+               (is (= #{:k 0 1 2 3 4} (<! (gc/sweep! a #{} (utils/now)))))
+               (is (= #{} (<! (raw-keys a)))))
              (<! (close-handles db-name a b))
              (done)))))
 

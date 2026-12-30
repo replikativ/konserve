@@ -4,6 +4,7 @@
   (:require [clojure.core.async :as async :refer [go <!]]
             [konserve.impl.defaults :as kd]
             [konserve.protocols :refer [PConditionalWrite -conditional-write-domain -revision
+                                        PConditionalDelete
                                         PEDNKeyValueStore -update-in
                                         PBinaryKeyValueStore PKeyIterable
                                         PMultiKeyEDNValueStore PMultiKeySupport
@@ -135,17 +136,26 @@
     (-update-in this key-vec meta (fn [_] val) (assoc opts :overwrite? true)))
 
   (-dissoc [_ key opts]
-    (let [{:keys [sync?]} opts]
+    (let [{:keys [sync? expected-revision]} opts]
       (async+sync sync?
                   {go do
                    <! do}
                   (go
-                    (let [v (get @state key ::not-found)]
-                      (if (not= v ::not-found)
-                        (do
-                          (atomic! state (fn [] (swap! state dissoc key)))
-                          true)
-                        false))))))
+                    ;; a rejection is thrown or delivered, as in `-update-in`
+                    (try
+                      (atomic! state
+                               (fn []
+                                 (let [present? (contains? @state key)]
+                                   (when (some? expected-revision)
+                                     (kd/check-revision! key expected-revision present?
+                                                         (first (get @state key))))
+                                   (when present? (swap! state dissoc key))
+                                   present?)))
+                      (catch #?(:clj Exception :cljs js/Error) e
+                        (if sync? (throw e) e)))))))
+
+  PConditionalDelete
+  (-supports-conditional-delete? [_] true)
 
   PConditionalWrite
   ;; :process. The compare and the write are one `swap!`, which covers every

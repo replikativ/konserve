@@ -242,16 +242,15 @@
    (dissoc store key {:sync? false}))
   ([store key opts]
    (log/trace :konserve/cache-dissoc {:key key})
-   ;; `konserve.core/dissoc` refuses this; the cached twin silently DELETED the
-   ;; key instead — verbatim the failure the capability exists to remove, and
-   ;; reachable by anyone who wraps their store in a cache.
-   (core/refuse-conditional-unsupported! "dissoc" opts)
+   (core/check-conditional-dissoc-supported! store opts)
    (async+sync (:sync? opts)
                *default-sync-translation*
                (go-locked
                 store key
                 (let [cache (:cache store)
-                      result (<?- (-dissoc store key opts))]
+                      result (try (<?- (-dissoc store key opts))
+                                  (catch #?(:clj Exception :cljs js/Error) e
+                                    (evict-on-conflict! cache key e)))]
                   (swap! cache cache/evict key)
                   ;; Match konserve.core/dissoc: only fire the hook when a
                   ;; value was actually removed (-dissoc returns false for an

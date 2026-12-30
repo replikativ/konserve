@@ -208,6 +208,37 @@
                                                   :key      logical-key
                                                   :expected expected}))))))))))))))
 
+(defn- conditional-delete-blob
+  "Delete `key` and its fence record only if the token is still `observed`, the
+   one that the read of this operation recorded."
+  [db key observed expected logical-key]
+  (if (nil? observed)
+    (go (ex-info "Cannot honour :expected-revision: no fence token was read for this key, so the delete cannot be made conditional."
+                 {:type :konserve/conditional-write-unsupported
+                  :key  logical-key}))
+    (readwrite-tx
+     db 'konserve.indexeddb/conditional-delete-blob
+     (fn [os reject!]
+       ;; A delete removes the token with the value, so the token alone tells a
+       ;; key that is gone, and one that was created anew, from the one read.
+       (let [token-req (.get os (fence-key key))]
+         (set! (.-onsuccess token-req)
+               (fn [_]
+                 (if (= observed (.-result token-req))
+                   (do (.delete os key)
+                       (.delete os (fence-key key)))
+                   ;; no token does not mean no key: it can have been created
+                   ;; anew, by an unconditional write
+                   (let [exists-req (.getKey os key)]
+                     (set! (.-onsuccess exists-req)
+                           (fn [_]
+                             (reject! (ex-info "Conditional delete rejected: the stored revision is not the expected one."
+                                               (cond-> {:type     :konserve/revision-mismatch
+                                                        :key      logical-key
+                                                        :expected expected}
+                                                 (undefined? (.-result exists-req))
+                                                 (assoc :actual defaults/absent)))))))))))))))
+
 (defn- read-fenced-blob
   "The value at `key` and its fence token, from ONE readwrite transaction —
    readwrite because a key read for a fenced write gets a token if it has none
@@ -563,6 +594,11 @@
   ;; Nothing outside this browser profile on this host can reach the database
   ;; at all, so there is no wider set of writers to claim.
   (-conditional-write-domain [_] :machine)
+
+  storage-layout/PConditionalDeleteBackingStore
+  (-delete-blob-if-unchanged [_this store-key env]
+    (conditional-delete-blob db store-key @(:fence-cell env)
+                             (:expected-revision env) (first (:key-vec env))))
 
   storage-layout/PBackingStore
   (-create-blob [_this store-key env]

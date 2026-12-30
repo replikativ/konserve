@@ -494,6 +494,28 @@
     (throw (ex-info (str op " cannot report a revision; :with-revision? was refused rather than ignored.")
                     {:type :konserve/with-revision-unsupported :op op}))))
 
+(defn conditional-dissoc?
+  "Does `dissoc` honour `:expected-revision` on this store? Not implied by
+   [[conditional-write?]]: a backend can fence its writes and not yet its
+   deletes. The reach is the store's [[conditional-write-domain]]."
+  [store]
+  (boolean (and (conditional-write? store)
+                (satisfies? protocols/PConditionalDelete store)
+                (protocols/-supports-conditional-delete? store))))
+
+(defn ^:no-doc check-conditional-dissoc-supported!
+  "Throw unless `store` can honour the conditional options in `opts` on a
+   `dissoc`. Public for `konserve.cache`, see [[check-conditional-supported!]]."
+  [store opts]
+  (refuse-conditional-unsupported! "dissoc" (select-keys opts [:with-revision?]))
+  (when (contains? opts :expected-revision)
+    (check-conditional-supported! store opts)
+    (when-not (conditional-dissoc? store)
+      (throw (ex-info "This store cannot make a delete conditional; :expected-revision was refused rather than ignored."
+                      {:type  :konserve/conditional-write-unsupported
+                       :op    "dissoc"
+                       :store (type store)})))))
+
 (defn update-in
   "Updates a position described by key-vec by applying up-fn and storing
   the result atomically. Returns a vector [old new] of the previous
@@ -899,12 +921,18 @@
                                                 result))))))
 
 (defn dissoc
-  "Removes an entry from the store. "
+  "Removes an entry from the store. Returns whether there was one.
+
+   `:expected-revision` removes it only while it still holds that revision (see
+   [[revision]]), with the reach of [[conditional-write-domain]], and rejects
+   with `:konserve/revision-mismatch` otherwise, also when the key is gone.
+   `konserve.core/absent` expects no entry: false if there is none, a mismatch if
+   there is one. Refused where [[conditional-dissoc?]] is false."
   ([store key]
    (dissoc store key {:sync? false}))
   ([store key opts]
    (log/trace :konserve/dissoc {:key key})
-   (refuse-conditional-unsupported! "dissoc" opts)
+   (check-conditional-dissoc-supported! store opts)
    (async+sync (:sync? opts)
                *default-sync-translation*
                (konserve.metrics/measured-go store :dissoc :api
