@@ -5,6 +5,12 @@ All notable, user-visible changes to konserve are documented here.
 ## 0.9
 
 ### Added
+- **Conditional deletes.** `dissoc` honours `:expected-revision`: the key is
+  removed only while it still holds that revision, else the call rejects with
+  `:konserve/revision-mismatch`. Supported by the memory store, both file
+  stores, IndexedDB and write-through tiers over them; other backends keep
+  refusing the option until they implement `PConditionalDeleteBackingStore`.
+  `konserve.core/conditional-dissoc?` tells.
 - **CBOR writes are checked.** A value written by the boring serializer is
   decoded and compared with the value before the blob is stored
   (`konserve.serializers/*verify-boring-writes*`, default true), as zstd frames
@@ -37,6 +43,11 @@ All notable, user-visible changes to konserve are documented here.
   rejected (see `konserve.core/update-in`), so `up-fn` must be side-effect free.
 
 ### Changed
+- **`konserve.gc/sweep!` keeps a key that is written again between its listing
+  and its deletion**, on stores with conditional deletes. Before, reusing the
+  name of a deleted pointer during a sweep could delete the new value. Those
+  stores now delete key by key: a file store sweep takes about as long as
+  before, a memory store about 30 instead of 5 microseconds per key.
 - Tiered stores now populate the frontend for whole byte-array `:blob`
   reads. The cache owns a copy and uses the same generation check as EDN.
   Stream handles retain their existing pass-through behavior.

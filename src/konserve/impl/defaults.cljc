@@ -284,17 +284,7 @@
        (some? (protocols/-conditional-write-domain backing))
        (not (satisfies? protocols/PSelfConditionalWrite backing))))
 
-(defn delete-blob*
-  "Remove/Delete key-value pair of backing store by given key. Returns true if the
-   key existed and was deleted, false if it was absent.
-
-   The -blob-exists? probe reports existed?/false-for-missing (konserve's contract,
-   enforced by the compliance suite). Callers that DON'T need that boolean — e.g.
-   datahike GC's bulk sweep — can pass `:ignore-existence? true` in opts: on a
-   PReadMissSafe backing (whose -delete-blob is idempotent) this skips the probe and
-   returns true, saving a round-trip (an S3 HEAD before the DELETE). On other
-   backings the hint is ignored and the probe stays (a local stat is cheap, and
-   -delete-blob there is not guaranteed idempotent)."
+(defn- delete-blob-unconditionally!
   [backing env]
   (async+sync
    (:sync? env) *default-sync-translation*
@@ -327,6 +317,26 @@
               (when cas-lock (<?- (-release cas-lock env))))))
         (finally
           (when cas-blob (<?- (-close cas-blob env)))))))))
+
+(declare delete-blob-if-unchanged!)
+
+(defn delete-blob*
+  "Remove/Delete key-value pair of backing store by given key. Returns true if the
+   key existed and was deleted, false if it was absent.
+
+   The -blob-exists? probe reports existed?/false-for-missing (konserve's contract,
+   enforced by the compliance suite). Callers that DON'T need that boolean — e.g.
+   datahike GC's bulk sweep — can pass `:ignore-existence? true` in opts: on a
+   PReadMissSafe backing (whose -delete-blob is idempotent) this skips the probe and
+   returns true, saving a round-trip (an S3 HEAD before the DELETE). On other
+   backings the hint is ignored and the probe stays (a local stat is cheap, and
+   -delete-blob there is not guaranteed idempotent).
+
+   With `:expected-revision` see `delete-blob-if-unchanged!`."
+  [backing env]
+  (if (some? (:expected-revision env))
+    (delete-blob-if-unchanged! backing env)
+    (delete-blob-unconditionally! backing env)))
 
 ;; ---------------------------------------------------------------------------
 ;; Timed blob operations
@@ -396,6 +406,16 @@
           (catch #?(:clj Throwable :cljs :default) e
             (metrics/finish! (:config env) :delete :io t0 e)
             (throw e))))))))
+
+(defn- supports-conditional-delete?
+  "Can this backing delete a key only while it holds a given revision? Under
+   konserve's lock always; a backing that fences itself has to say how."
+  [backing config]
+  (or (needs-sidecar-lock? backing config)
+      (and (satisfies? protocols/PConditionalWrite backing)
+           (some? (protocols/-conditional-write-domain backing))
+           (satisfies? protocols/PSelfConditionalWrite backing)
+           (satisfies? layout/PConditionalDeleteBackingStore backing))))
 
 (defn delete-blob
   "Remove the key's blob from the backing store — timed as `:delete`."
@@ -551,6 +571,81 @@
                (when-let [b @held]
                  (reset! held nil)
                  (<?- (-close b env))))))
+
+(defn- read-fenced-meta
+  "The metadata of `store-key` for a conditional delete, as [exists? meta]."
+  [backing env store-key]
+  (async+sync
+   (:sync? env) *default-sync-translation*
+   (go-try-
+    (let [{:keys [serializers read-handlers config key-vec]} env]
+      (if-not (or (satisfies? PReadMissSafe backing)
+                  (<?- (-blob-exists? backing store-key env)))
+        [false nil]
+        (let [held-blob (atom (<?- (-create-blob backing store-key env)))]
+          (try
+            (let [held-lock (atom (when (:lock-blob? config)
+                                    (<?- (get-lock @held-blob (first key-vec) env))))]
+              (try
+                [true (first (<?- (read-blob @held-blob read-handlers serializers env)))]
+                (finally
+                  (<?- (release-held-lock! held-lock (first key-vec) env)))))
+            (catch #?(:clj Exception :cljs js/Error) e
+              (if (store-key-not-found? e) [false nil] (throw e)))
+            (finally
+              (<?- (close-held-blob! held-blob env))))))))))
+
+(defn- delete-blob-if-unchanged!
+  "Delete the key only while it holds `:expected-revision`, else throw as a
+   fenced write does (see `check-revision!`). Returns true, or false when
+   `absent` was expected and the key is absent.
+
+   The two mechanisms are those of `locked-io-attempt`: konserve's lock on the
+   sidecar, held from the read of the metadata to the delete, or a backing that
+   fences itself and deletes in one step with its own check.
+
+   The sidecar is created if there is none, as for a fenced write, and it stays
+   behind. A sweep deletes far more keys than are ever fenced, and must not
+   trade each for a sidecar, so it sets `::existing-sidecar-only?`: a key
+   without a sidecar has never been written or read with a revision, and is
+   then protected by konserve's in-process lock and by the check directly
+   before the delete, but not against a write of another process between the
+   two."
+  [backing {:keys [key-vec base config expected-revision] :as env}]
+  (async+sync
+   (:sync? env) *default-sync-translation*
+   (go-try-
+    (let [key           (first key-vec)
+          store-key     (key->store-key key)
+          self-fenced?  (not (needs-sidecar-lock? backing config))
+          cas-store-key (str store-key cas-lock-suffix)
+          ;; `:write-binary` reads the metadata and not the value, and is an
+          ;; operation whose read a self-fencing backing records.
+          env           (assoc env
+                               :operation :write-binary
+                               :store-key store-key
+                               :header-size header-size
+                               :fence-cell (atom nil))
+          on-error      (fn [e] (ex-info "Could not delete key."
+                                         {:key key :base base :exception e}))
+          cas-blob      (when (and (not self-fenced?)
+                                   (or (not (::existing-sidecar-only? env))
+                                       (<?- (-blob-exists? backing cas-store-key env))))
+                          (<?- (-create-blob backing cas-store-key env)))]
+      (try
+        (let [cas-lock (when cas-blob (<?- (get-lock cas-blob key env)))]
+          (try
+            (let [[exists? old-meta] (<?- (read-fenced-meta backing env store-key))]
+              (check-revision! key expected-revision exists? old-meta)
+              (cond
+                (not exists?) false
+                self-fenced?  (do (<?- (layout/-delete-blob-if-unchanged backing store-key env))
+                                  true)
+                :else         (<?- (delete-blob-once! (:sync? env) backing store-key env on-error))))
+            (finally
+              (when cas-lock (<?- (-release cas-lock env))))))
+        (finally
+          (when cas-blob (<?- (-close cas-blob env)))))))))
 
 (defn get-lock [this store-key env]
   (async+sync
@@ -1262,6 +1357,10 @@
                   :config     config
                   :sync?      (:sync? opts)
                   :ignore-existence? (:ignore-existence? opts)
+                  :expected-revision (:expected-revision opts)
+                  ::existing-sidecar-only? (::existing-sidecar-only? opts)
+                  :serializers serializers
+                  :read-handlers read-handlers
                   :buffer-size buffer-size
                   :msg        {:type :deletion-error
                                :key  key}}))
@@ -1379,6 +1478,9 @@
                      {:deleted (into #{} (mapcat physical->logical) (:deleted result))
                       :failed (into {} (mapcat (fn [[k e]] (map (fn [l] [l e]) (physical->logical k))))
                                     (:failed result))})))))
+
+  protocols/PConditionalDelete
+  (-supports-conditional-delete? [_] (supports-conditional-delete? backing config))
 
   protocols/PKeyPage
   (-supports-key-pages? [_] (satisfies? layout/PKeyPageBackingStore backing))

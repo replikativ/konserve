@@ -44,6 +44,16 @@
   (-batch-delete [this keys opts]
     "Return {:deleted #{logical-keys} :failed {logical-key diagnostic}}."))
 
+(defprotocol PConditionalDelete
+  "Optional: stores whose `-dissoc` honours `:expected-revision`, deleting the
+   key only while it still holds that revision, with the reach that
+   `PConditionalWrite` declares.
+
+   Apart from `PConditionalWrite`, because a store can fence its writes without
+   being able to fence a delete yet: `konserve.core/dissoc` then refuses the
+   option instead of deleting unconditionally."
+  (-supports-conditional-delete? [this]))
+
 (defprotocol PKeyPage
   "Optional bounded metadata enumeration. A nil cursor starts a scan; a nil
    returned cursor ends it. Pages are not a transactional snapshot."

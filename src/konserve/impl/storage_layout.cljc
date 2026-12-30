@@ -191,6 +191,18 @@
     "Return {:deleted #{store-keys} :failed {store-key diagnostic}}. Every
      requested key must occur in exactly one result category."))
 
+(defprotocol PConditionalDeleteBackingStore
+  "Optional, for backings that evaluate the precondition themselves
+   (`konserve.protocols/PSelfConditionalWrite`). A backing that relies on
+   konserve's lock needs nothing: its `-delete-blob` runs under that lock."
+  (-delete-blob-if-unchanged [this store-key env]
+    "Delete the blob in one step with the check that it is still the one this
+     operation read. Before this call konserve reads the metadata with the `env`
+     of a fenced `:write-binary`: `:expected-revision` holds the caller's
+     revision, `:fence-cell` what the backing recorded in that read, the same
+     as for the `-sync` of a fenced write. A blob that changed or is gone throws
+     an ex-info of `:type` `:konserve/revision-mismatch`."))
+
 (defprotocol PKeyPageBackingStore
   "Optional bounded physical-key enumeration; nil cursor starts/ends a scan."
   (-key-page-blobs [this cursor env]

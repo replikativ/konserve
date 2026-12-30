@@ -56,3 +56,36 @@
                      ts3 (utils/now)]
                  (is (= 5 (count (<?- (gc/sweep! store #{:foo :baz :binbar} ts3 2)))))))))
           true))))))
+
+(defn- between-listing-and-deletes
+  "A `:cancel?` for `gc/sweep!` that runs `f` once the first page is listed."
+  [f]
+  (let [calls (atom 0)]
+    (fn [] (when (= 2 (swap! calls inc)) (f)) false)))
+
+(defn test-sweep-keeps-rewritten-keys
+  "A key that is written again between its listing and its delete holds a value
+   that the sweep has not judged. `store` needs synchronous operations. Returns
+   a channel."
+  [store]
+  (go
+    (let [opts {:sync? true}]
+      (doseq [k [:kept :dead :rewritten :pointer :vanished]]
+        (k/assoc store k :old opts))
+      ;; as a branch head is read: the key is fenceable from here on
+      (k/get store :pointer nil (assoc opts :with-revision? true))
+      (<?- (a/timeout 10))
+      (let [cutoff (utils/now)
+            swept (<?- (gc/sweep! store #{:kept} cutoff 1000
+                                  {:cancel? (between-listing-and-deletes
+                                             #(do (k/assoc store :rewritten :new opts)
+                                                  (k/dissoc store :pointer opts)
+                                                  (k/assoc store :pointer :new opts)
+                                                  (k/dissoc store :vanished opts)))}))]
+        (is (= #{:dead :vanished} swept) "what was rewritten is not reported as deleted")
+        (is (= {:kept :old :rewritten :new :pointer :new}
+               (into {} (map (fn [{:keys [key]}] [key (k/get store key nil opts)]))
+                     (k/keys store opts))))
+        (<?- (a/timeout 10))
+        (is (= #{:rewritten :pointer} (<?- (gc/sweep! store #{:kept} (utils/now))))
+            "the next sweep judges them anew")))))

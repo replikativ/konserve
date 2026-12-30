@@ -1,10 +1,11 @@
 (ns konserve.gc
   (:require [clojure.core.async :as async]
             [konserve.core :as k]
-            [konserve.protocols :as p]
+            [konserve.impl.defaults :as defaults]
             #?(:clj [konserve.utils :as utils :refer [async+sync *default-sync-translation*]]
                :cljs [konserve.utils :as utils :refer [*default-sync-translation*]
                       :refer-macros [async+sync]])
+            [replikativ.logging :as log]
             [superv.async :refer [go-try- <?-]])
   #?(:clj (:import [java.util Date])))
 
@@ -16,27 +17,56 @@
     (throw (ex-info "Sweep cancelled; completed deletions are not rolled back."
                     {:type :konserve/sweep-cancelled}))))
 
-(defn- delete-individually! [store keys concurrency opts]
+(defn- delete-one!
+  "Delete the entry that `candidate` lists. With a revision only that very
+   entry: the key may have been written again since it was listed, and then
+   holds a value that this sweep has not judged. Returns [key gone?]; a key
+   that is already missing is gone, as in a batch."
+  [store {:keys [key revision]} conditional? opts]
   (async+sync (:sync? opts) *default-sync-translation*
               (go-try-
-               (doseq [group (partition-all concurrency keys)]
-                 (cancelled! opts)
-                 (if (:sync? opts)
-                   #?(:clj
-                      (let [pending (mapv (fn [key]
-                                            (future (k/dissoc store key {:sync? true :ignore-existence? true}))) group)]
-                        ;; Wait for every dispatched delete before propagating an
-                        ;; error, so no work is left running after sweep returns.
-                        (let [results (mapv (fn [f] (try @f (catch Throwable e e))) pending)]
-                          (doseq [r results] (when (instance? Throwable r) (throw r)))))
-                      :cljs
-                      (doseq [key group] (k/dissoc store key {:sync? true :ignore-existence? true})))
-                   (let [pending (mapv #(k/dissoc store % {:ignore-existence? true}) group)
-                         results (<?- (async/into [] (async/merge pending)))]
-                     ;; merge treats exceptions as ordinary values. Explicitly
-                     ;; surface them after draining all dispatched channels.
+               (if conditional?
+                 (try
+                   (<?- (k/dissoc store key {:sync? (:sync? opts)
+                                             :expected-revision revision
+                                             ::defaults/existing-sidecar-only? true}))
+                   [key true]
+                   (catch #?(:clj Exception :cljs js/Error) e
+                     (let [{:keys [type actual]} (ex-data e)]
+                       (cond
+                         (not= :konserve/revision-mismatch type) (throw e)
+                         (= k/absent actual) [key true]
+                         :else (do (log/debug :konserve/sweep-kept-rewritten-key {:key key})
+                                   [key false])))))
+                 (do (<?- (k/dissoc store key {:sync? (:sync? opts) :ignore-existence? true}))
+                     [key true])))))
+
+(defn- delete-individually!
+  "Delete `candidates`, `concurrency` at a time. Returns the keys that are gone."
+  [store candidates concurrency conditional? opts]
+  (async+sync (:sync? opts) *default-sync-translation*
+              (go-try-
+               (loop [groups (partition-all concurrency candidates) gone []]
+                 (if-let [group (first groups)]
+                   (let [_ (cancelled! opts)
+                         ;; Wait for every dispatched delete before propagating an
+                         ;; error, so no work is left running after sweep returns.
+                         results
+                         (if (:sync? opts)
+                           #?(:clj (mapv (fn [f] (try @f (catch Throwable e e)))
+                                         (mapv #(future (delete-one! store % conditional? opts)) group))
+                              :cljs (mapv #(delete-one! store % conditional? opts) group))
+                           (<?- (async/into [] (async/merge (mapv #(delete-one! store % conditional? opts) group)))))]
+                     ;; merge treats exceptions as ordinary values
                      (doseq [r results]
-                       (when (instance? #?(:clj Throwable :cljs js/Error) r) (throw r)))))))))
+                       (when (instance? #?(:clj Throwable :cljs js/Error) r) (throw r)))
+                     ;; and drops a channel that closed without a result
+                     (when (not= (count results) (count group))
+                       (throw (ex-info "A delete of the sweep ended without a result."
+                                       {:type :konserve/sweep-unanswered-delete})))
+                     (recur (next groups)
+                            (into gone (keep (fn [[key gone?]] (when gone? [key]))) results)))
+                   (into [] cat gone))))))
 
 (defn- sweep-batches! [store candidates batch-size opts report]
   (async+sync (:sync? opts) *default-sync-translation*
@@ -44,11 +74,18 @@
                (loop [batches (seq (partition-all batch-size candidates)) report report]
                  (if-let [batch (first batches)]
                    (let [_ (cancelled! opts)
-                         keys (mapv :key batch)
+                         conditional? (k/conditional-dissoc? store)
+                         ;; an entry written before revisions existed has none
+                         {fenced true others false}
+                         (group-by #(and conditional? (defaults/valid-revision? (:revision %))) batch)
+                         gone (<?- (delete-individually! store fenced (:concurrency opts 32) true opts))
+                         other-keys (mapv :key others)
                          _ (cond
-                             (k/batch-delete-capable? store) (<?- (k/batch-dissoc store keys (select-keys opts [:sync?])))
-                             (utils/multi-key-capable? store) (<?- (k/multi-dissoc store keys (select-keys opts [:sync?])))
-                             :else (<?- (delete-individually! store keys (:concurrency opts 32) opts)))
+                             (empty? others) nil
+                             (k/batch-delete-capable? store) (<?- (k/batch-dissoc store other-keys (select-keys opts [:sync?])))
+                             (utils/multi-key-capable? store) (<?- (k/multi-dissoc store other-keys (select-keys opts [:sync?])))
+                             :else (<?- (delete-individually! store others (:concurrency opts 32) false opts)))
+                         keys (into gone other-keys)
                          report (if (:collect-deleted? opts true)
                                   (into report keys)
                                   (-> report (update :deleted-count + (count keys)) (update :batches inc)))]
@@ -61,6 +98,11 @@
    Capture the guard cutoff BEFORE marking. This primitive does not serialize
    root publication with deletion; the caller owns that coordination contract.
    Age floors do not protect old objects promoted into roots after the mark.
+
+   A key that is written again between its listing and its deletion is kept,
+   where the store supports it (`konserve.core/conditional-dissoc?`): each
+   delete is then conditional on the listed revision and is issued on its own.
+   Other stores delete by key, natively in batches where they can.
 
    Options: :sync?, :concurrency (default 32, bounds individual deletes),
    :page-size (default 1000), :collect-deleted? (default true, returns a set;

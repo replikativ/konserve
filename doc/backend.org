@@ -407,6 +407,15 @@
    blob operations it always did, with no sidecar create and no extra existence
    probe.
 
+   *Conditional deletes* are a capability of their own,
+   =konserve.core/conditional-dissoc?=. A backing under konserve's lock has it
+   without doing anything. One that evaluates the condition itself implements
+   =PConditionalDeleteBackingStore/-delete-blob-if-unchanged=, which deletes
+   only if what the operation's read recorded in =:fence-cell= still stands
+   (=DELETE ... WHERE revision = ?=, or a delete with =If-Match=). Until it
+   does, =dissoc= refuses =:expected-revision=, and =konserve.gc/sweep!= deletes
+   by key.
+
    *Verify the claim.* =konserve.compliance-test/conditional-write-compliance-test=
    is the contract, and a store without the capability passes it by refusing;
    =async-conditional-write-compliance-test= is the same contract for async-only
