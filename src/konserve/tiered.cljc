@@ -625,9 +625,12 @@
 
   protocols/PConditionalDelete
   ;; Decided by the backend like a conditional write, so under the same policy.
+  ;; Not with `:frontend-only` reads: `-keys` then lists the frontend's
+  ;; revisions, which the backend never matches.
   (-supports-conditional-delete? [_]
     (boolean
      (and (= :write-through write-policy)
+          (not= :frontend-only read-policy)
           (satisfies? protocols/PConditionalDelete backend-store)
           (protocols/-supports-conditional-delete? backend-store))))
 

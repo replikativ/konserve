@@ -73,7 +73,11 @@
   p/PConditionalWrite
   (-conditional-write-domain [_] :machine)
   l/PBackingStore
-  (-create-blob [_ k env] (sync! env) (open-blob base k))
+  (-create-blob [_ k env]
+    (sync! env)
+    (when (and (:must-exist? env) (not (.exists (File. base k))))
+      (throw (l/store-key-not-found-ex k)))
+    (open-blob base k))
   (-blob-exists? [_ k env] (sync! env) (.exists (File. base k)))
   (-delete-blob [_ k env] (sync! env) (Files/deleteIfExists (.toPath (File. base k))))
   (-migratable [_ _ _ _] nil)

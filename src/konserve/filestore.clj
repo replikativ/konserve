@@ -7,7 +7,7 @@
    [konserve.impl.defaults :as kd :refer [update-blob connect-default-store key->store-key store-key->uuid-key normalize-store-config]]
    [konserve.impl.storage-layout :refer [PBackingStore
                                          PBackingBlob -close
-                                         PBackingLock header-size
+                                         PBackingLock header-size store-key-not-found-ex
                                          PStreamingBinaryWrite]]
    [konserve.nio-helpers :refer [blob->channel]]
    [konserve.protocols :as kp]
@@ -250,15 +250,18 @@
   (-conditional-write-domain [_] :machine)
   PBackingStore
   (-create-blob [_this store-key env]
-    (let [{:keys [sync?]} env
+    (let [{:keys [sync? must-exist?]} env
           path (get-path filesystem base store-key)
           standard-open-option (into-array StandardOpenOption
-                                           [StandardOpenOption/WRITE
-                                            StandardOpenOption/READ
-                                            StandardOpenOption/CREATE])
-          ac               (if sync?
-                             (FileChannel/open path standard-open-option)
-                             (AsynchronousFileChannel/open path standard-open-option))]
+                                           (cond-> [StandardOpenOption/WRITE
+                                                    StandardOpenOption/READ]
+                                             (not must-exist?) (conj StandardOpenOption/CREATE)))
+          ac               (try
+                             (if sync?
+                               (FileChannel/open path standard-open-option)
+                               (AsynchronousFileChannel/open path standard-open-option))
+                             (catch java.nio.file.NoSuchFileException e
+                               (throw (if must-exist? (store-key-not-found-ex store-key) e))))]
       (if sync? ac (go ac))))
   (-delete-blob [_this store-key env]
     (async+sync (:sync? env) *default-sync-translation*

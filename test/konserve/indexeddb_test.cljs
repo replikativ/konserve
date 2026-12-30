@@ -805,6 +805,11 @@
                  (<! (k/assoc a :k 1))
                  (is (mismatch? (<! (delete-across interleave))))
                  (is (= 2 (<! (k/get a :k))) "the other tab's value stands")))
+             (testing "a delete: the rejection says that the key is gone"
+               (let [e (<! (delete-across #(k/dissoc b :k)))]
+                 (is (mismatch? e))
+                 (is (= k/absent (:actual (ex-data e)))))
+               (<! (k/assoc a :k 2)))
              (testing "a sweep leaves no fence records behind"
                (doseq [i (range 5)] (<! (k/assoc a i i)))
                (<! (timeout 10))

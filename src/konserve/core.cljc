@@ -503,7 +503,7 @@
                 (satisfies? protocols/PConditionalDelete store)
                 (protocols/-supports-conditional-delete? store))))
 
-(defn check-conditional-dissoc-supported!
+(defn ^:no-doc check-conditional-dissoc-supported!
   "Throw unless `store` can honour the conditional options in `opts` on a
    `dissoc`. Public for `konserve.cache`, see [[check-conditional-supported!]]."
   [store opts]

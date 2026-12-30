@@ -159,7 +159,10 @@
 
 (defprotocol PBackingStore
   "Backing store protocol for default implementation of the high-level konserve protocol."
-  (-create-blob [this store-key env] "Create a blob object to write a metadata and value into.")
+  (-create-blob [this store-key env]
+    "Create a blob object to write a metadata and value into. With `:must-exist?`
+     in `env` the blob is only read: a backing whose blobs come into existence
+     here throws `store-key-not-found-ex` for a missing one instead.")
   (-delete-blob [this store-key env] "Delete a blob object under path.")
   (-blob-exists? [this store-key env] "Check whether blob exists under path")
   (-migratable [this key store-key env] "Check if blob exists elsewhere and return a migration key or nil.")
@@ -201,7 +204,8 @@
      of a fenced `:write-binary`: `:expected-revision` holds the caller's
      revision, `:fence-cell` what the backing recorded in that read, the same
      as for the `-sync` of a fenced write. A blob that changed or is gone throws
-     an ex-info of `:type` `:konserve/revision-mismatch`."))
+     an ex-info of `:type` `:konserve/revision-mismatch`, with `:actual`
+     `konserve.core/absent` if it is known to be gone."))
 
 (defprotocol PKeyPageBackingStore
   "Optional bounded physical-key enumeration; nil cursor starts/ends a scan."

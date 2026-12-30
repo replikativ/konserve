@@ -228,9 +228,11 @@
                    (do (.delete os key)
                        (.delete os (fence-key key)))
                    (reject! (ex-info "Conditional delete rejected: the stored revision is not the expected one."
-                                     {:type     :konserve/revision-mismatch
-                                      :key      logical-key
-                                      :expected expected}))))))))))
+                                     (cond-> {:type     :konserve/revision-mismatch
+                                              :key      logical-key
+                                              :expected expected}
+                                       (undefined? (.-result token-req))
+                                       (assoc :actual defaults/absent))))))))))))
 
 (defn- read-fenced-blob
   "The value at `key` and its fence token, from ONE readwrite transaction —

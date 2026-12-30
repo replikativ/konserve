@@ -57,6 +57,37 @@
           (is (true? (k/dissoc store :a (assoc opts :expected-revision listed))))
           (is (= (inc n) (sidecars dir))))))))
 
+(defrecord ProbedBacking [inner after-probe]
+  p/PConditionalWrite
+  (-conditional-write-domain [_] (p/-conditional-write-domain inner)))
+
+(extend ProbedBacking
+  layout/PBackingStore
+  (into {}
+        (map (fn [method]
+               [method (fn [{:keys [inner after-probe]} & args]
+                         (let [answer (apply @(ns-resolve 'konserve.impl.storage-layout (symbol (name method)))
+                                             inner args)]
+                           (when (= :-blob-exists? method) (after-probe (first args)))
+                           answer))]))
+        (keys (:sigs layout/PBackingStore))))
+
+(deftest a-key-that-another-handle-deletes-leaves-no-empty-blob
+  (testing "opening a file creates it, so the read of a sweep must not"
+    (doseq [sync? [true false]]
+      (with-fs-store
+        (fn [dir a]
+          (k/assoc a :k 1 opts)
+          (Thread/sleep 5)
+          (let [b (connect-fs-store dir :opts opts)
+                delete (delay (k/dissoc b :k opts))
+                a (update a :backing ->ProbedBacking
+                          #(when (= % (defaults/key->store-key :k)) @delete))
+                swept (gc/sweep! a #{} (utils/now) 1000 {:sync? sync?})]
+            (is (= #{:k} (if sync? swept (<!! swept))))
+            (is (realized? delete))
+            (is (= [] (remove #(.isDirectory ^java.io.File %) (file-seq (io/file dir)))))))))))
+
 (deftest a-delete-and-a-write-of-another-handle-are-ordered
   (testing "whichever comes first, the value written stays: a delete that comes
             second no longer finds the revision that it expects"
@@ -85,7 +116,11 @@
         (sfb/before-delete! store #(k/assoc other :k 2 opts))
         (is (= :konserve/revision-mismatch
                (outcome #(k/dissoc store :k (assoc opts :expected-revision r)))))
-        (is (= 2 (k/get store :k nil opts))))))
+        (is (= 2 (k/get store :k nil opts))))
+      (testing "a key that goes in between is gone, for a sweep"
+        (Thread/sleep 5)
+        (sfb/before-delete! store #(k/dissoc other :k opts))
+        (is (= #{:k} (gc/sweep! store #{} (utils/now) 1000 opts))))))
   (testing "without one the store refuses, and a sweep deletes as before"
     (let [store (sfb/connect-without-conditional-delete)]
       (is (k/conditional-write? store))
@@ -118,7 +153,13 @@
         "a frontend's revision is none of the backend's")
     (is (= 1 (k/get back :k nil opts)))
     (doseq [policy [:write-behind :write-around :frontend-only]]
-      (is (not (k/conditional-dissoc? (tier policy)))))))
+      (is (not (k/conditional-dissoc? (tier policy)))))
+    (testing "a store that lists its frontend still collects"
+      (let [store (tiered/connect-tiered-store front back :write-policy :write-through
+                                               :read-policy :frontend-only :opts opts)]
+        (Thread/sleep 5)
+        (is (= #{:k} (gc/sweep! store #{} (utils/now) 1000 opts)))
+        (is (nil? (k/get back :k nil opts)))))))
 
 (deftest the-lock-decides-and-not-the-flag
   (let [store #(defaults/map->DefaultStore {:backing (sfb/->LockFencedBacking (atom {})) :config %})]

@@ -2,7 +2,7 @@
   "An in-memory backing that evaluates its preconditions itself, as S3 does with
    an ETag: every blob has a tag, a fenced read records it in `:fence-cell`, and
    the write or delete of that operation happens only if the tag still stands."
-  (:require [konserve.impl.defaults :refer [connect-default-store]]
+  (:require [konserve.impl.defaults :refer [absent connect-default-store]]
             [konserve.impl.storage-layout :as sl
              :refer [PBackingStore PBackingBlob PBackingLock PReadMissSafe store-key-not-found-ex]]
             [konserve.protocols :as p]
@@ -13,10 +13,11 @@
 (defn- async [env body-fn]
   (async+sync (:sync? env) *default-sync-translation* (go-try- (body-fn))))
 
-(defn- mismatch [env]
-  (ex-info "Precondition failed." {:type :konserve/revision-mismatch
-                                   :key (first (:key-vec env))
-                                   :expected (:expected-revision env)}))
+(defn- mismatch [env entry]
+  (ex-info "Precondition failed." (cond-> {:type :konserve/revision-mismatch
+                                           :key (first (:key-vec env))
+                                           :expected (:expected-revision env)}
+                                    (nil? entry) (assoc :actual absent))))
 
 (defrecord NoLock []
   PBackingLock
@@ -43,7 +44,7 @@
                       fence (:fence-cell env)]
                   (swap! state (fn [s]
                                  (when (and fence (not= @fence (:tag (get s store-key))))
-                                   (throw (mismatch env)))
+                                   (throw (mismatch env (get s store-key))))
                                  (assoc s store-key entry)))
                   nil)))
   (-close [_ env] (async env (constantly nil)))
@@ -75,7 +76,7 @@
     (async env #(do (when-let [f (first (reset-vals! hook nil))] (f))
                     (swap! state (fn [s]
                                    (when (not= @(:fence-cell env) (:tag (get s store-key)))
-                                     (throw (mismatch env)))
+                                     (throw (mismatch env (get s store-key))))
                                    (dissoc s store-key)))
                     nil))))
 

@@ -548,9 +548,22 @@
   storage-layout/PBackingStore
   (-create-blob [_this store-key env]
     (let [store-path (path.join base store-key)]
-      (if (:sync? env)
-        (open-file-channel store-path)
-        (open-async-file-channel store-path))))
+      (cond
+        (not (:must-exist? env))
+        (if (:sync? env)
+          (open-file-channel store-path)
+          (open-async-file-channel store-path))
+
+        (:sync? env)
+        (try (open-file-channel store-path {:flags "r+"})
+             (catch js/Error e
+               (throw (if (= "ENOENT" (.-code e)) (storage-layout/store-key-not-found-ex store-key) e))))
+
+        :else
+        (go (let [res (<! (open-async-file-channel store-path {:flags "r+"}))]
+              (if (and (instance? js/Error res) (= "ENOENT" (.-code res)))
+                (storage-layout/store-key-not-found-ex store-key)
+                res))))))
   (-delete-blob [this store-key env] (_delete-blob this store-key env))
   (-blob-exists? [this store-key env]
     (let [store-path (path.join (.-base this) store-key)]

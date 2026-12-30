@@ -582,8 +582,11 @@
       (if-not (or (satisfies? PReadMissSafe backing)
                   (<?- (-blob-exists? backing store-key env)))
         [false nil]
-        (let [held-blob (atom (<?- (-create-blob backing store-key env)))]
+        (let [held-blob (atom nil)]
           (try
+            ;; Without a sidecar another process can delete the key after the
+            ;; probe. Opening it must not create an empty blob then.
+            (reset! held-blob (<?- (-create-blob backing store-key (assoc env :must-exist? true))))
             (let [held-lock (atom (when (:lock-blob? config)
                                     (<?- (get-lock @held-blob (first key-vec) env))))]
               (try
@@ -607,10 +610,10 @@
    The sidecar is created if there is none, as for a fenced write, and it stays
    behind. A sweep deletes far more keys than are ever fenced, and must not
    trade each for a sidecar, so it sets `::existing-sidecar-only?`: a key
-   without a sidecar has never been written or read with a revision, and is
-   then protected by konserve's in-process lock and by the check directly
-   before the delete, but not against a write of another process between the
-   two."
+   without a sidecar has never been written conditionally or read with a
+   revision, and is then protected by the store's lock for the key and by the
+   check directly before the delete, but not against a write through another
+   store on the same directory, or by another process, between the two."
   [backing {:keys [key-vec base config expected-revision] :as env}]
   (async+sync
    (:sync? env) *default-sync-translation*
@@ -1137,7 +1140,7 @@
 
             (ends-with? store-key ".ksv")
             (let [keys-new (try
-                             (let [blob        (<?- (-create-blob backing store-key env))
+                             (let [blob        (<?- (-create-blob backing store-key (assoc env :must-exist? true)))
                                    env         (update-in env [:msg :keys] (fn [_] store-key))
                                    env    (assoc env :store-key store-key)
                                    lock   (when (and (:in-place? config) (:lock-blob? config))
