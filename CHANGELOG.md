@@ -35,6 +35,10 @@ All notable, user-visible changes to konserve are documented here.
   that flag, and a conditional write would have reported success unwritten.
   A conditional `update-in` on this backend can run `up-fn` and still be
   rejected (see `konserve.core/update-in`), so `up-fn` must be side-effect free.
+- **Explicit recovery of staged files.** On a dedicated JVM file store,
+  `konserve.filestore/cleanup-staging!` reclaims abandoned per-writer staging
+  files after an interrupted write. The host must pin the directory identity
+  and exclude writers through recovery. Ordinary open and GC are unchanged.
 
 ### Changed
 - Tiered stores now populate the frontend for whole byte-array `:blob`
