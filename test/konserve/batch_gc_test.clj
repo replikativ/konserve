@@ -12,7 +12,7 @@
             [superv.async :refer [go-try- <?-]])
   (:import [java.util Date]))
 
-(defrecord TestStore [delegate locks pages requests failed malformed native? hooks active peak fail-key]
+(defrecord TestStore [delegate locks pages requests failed malformed native? hooks active peak fail-key conditional?]
   p/PWriteHookStore
   (-get-write-hooks [_] hooks)
   (-set-write-hooks! [this h] (assoc this :hooks h))
@@ -31,6 +31,10 @@
                      (when (= key fail-key) (throw (ex-info "Delete failed" {:type :test/delete-failed})))
                      (<?- (p/-dissoc delegate key opts))
                      (finally (swap! active dec)))))))
+  p/PConditionalWrite
+  (-conditional-write-domain [_] (when conditional? (p/-conditional-write-domain delegate)))
+  p/PConditionalDelete
+  (-supports-conditional-delete? [_] (boolean conditional?))
   p/PKeyIterable
   (-keys [_ opts]
     (swap! requests conj :full-list)
@@ -275,3 +279,25 @@
                (try (k/key-page paged nil {:sync? true :limit 1})
                     (catch Exception e (:type (ex-data e)))))))
       (finally (fs/delete-store path)))))
+
+(deftest write-once-keys-are-swept-in-batches
+  (doseq [[description options batches] [["conditional deletes" {:conditional? true} [[:delete [[:node 1] [:node 2]]]]]
+                                         ["no conditional deletes" {} [[:delete [:head [:node 1] [:node 2]]]]]]]
+    (testing description
+      (let [{:keys [delegate requests] :as store} (fixture options)
+            opts {:sync? true}
+            listed (atom 0)]
+        (doseq [k [:head :kept [:node 1] [:node 2]]] (k/assoc delegate k :old opts))
+        (Thread/sleep 10)
+        (let [swept (gc/sweep! store #{:kept} (Date.) 1000
+                               {:sync? true
+                                :write-once? vector?
+                                ;; the second call comes between the listing and the deletes
+                                :cancel? #(do (when (and (:conditional? options) (= 2 (swap! listed inc)))
+                                                (k/assoc delegate :head :new opts))
+                                              false)})]
+          (is (= (cond-> #{[:node 1] [:node 2]} (not (:conditional? options)) (conj :head)) swept))
+          (is (= (map (comp set second) batches)
+                 (map (comp set second) (filter vector? @requests)))
+              "the others go in one batch")
+          (is (= (when (:conditional? options) :new) (k/get delegate :head nil opts))))))))

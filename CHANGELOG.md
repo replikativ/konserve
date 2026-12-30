@@ -11,6 +11,10 @@ All notable, user-visible changes to konserve are documented here.
   stores, IndexedDB and write-through, frontend-first tiers over them; other backends keep
   refusing the option until they implement `PConditionalDeleteBackingStore`.
   `konserve.core/conditional-dissoc?` tells.
+- **`:write-once?` for sweeps.** `konserve.gc/sweep!` deletes each key on
+  condition where the store can, which on a remote store is a read and a delete
+  per key. Keys that this predicate names are never written again, so they are
+  deleted in batches as before.
 - **CBOR writes are checked.** A value written by the boring serializer is
   decoded and compared with the value before the blob is stored
   (`konserve.serializers/*verify-boring-writes*`, default true), as zstd frames
