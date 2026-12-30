@@ -19,6 +19,7 @@
    [java.nio.channels FileChannel AsynchronousFileChannel CompletionHandler FileLock]
    [java.nio ByteBuffer]
    [java.nio.file CopyOption Files StandardCopyOption FileSystem FileSystems Path Paths OpenOption LinkOption StandardOpenOption]
+   [java.nio.file.attribute BasicFileAttributes]
    [java.util Date UUID]))
 
 (defn- channel-input-stream
@@ -345,6 +346,72 @@
                 (go-try-
                  (sync-base filesystem base
                             (true? (get-in env [:config :allow-unsafe-directory-sync?])))))))
+
+;; Only names produced by update-blob* (a hasch UUID and a writer UUID).
+;; Never infer from an empty final file that its contents can be discarded.
+(def ^:private staging-name
+  #"[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.ksv\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.new")
+
+(defn- file-attributes ^BasicFileAttributes [^Path path]
+  (let [^"[Ljava.nio.file.LinkOption;" opts (into-array [LinkOption/NOFOLLOW_LINKS])]
+    (Files/readAttributes path BasicFileAttributes opts)))
+
+(defn- check-cleanup-directory! [^Path root directory-id]
+  (when-not (and (.isAbsolute root) (.getParent root) (= root (.normalize root)))
+    (throw (ex-info "Require an absolute normalized store path" {:type ::invalid-directory})))
+  ;; Check each component before descending, including ancestors of the store.
+  (reduce (fn [^Path parent ^Path part]
+            (let [dir (.resolve parent part)
+                  attrs (file-attributes dir)]
+              (when-not (and (.isDirectory attrs)
+                             (or (not= dir root)
+                                 (and (.fileKey attrs) (= directory-id (str (.fileKey attrs))))))
+                (throw (ex-info "Unexpected store directory" {:type ::invalid-directory})))
+              dir))
+          (.getRoot root) root))
+
+(defn cleanup-staging!
+  "Synchronously discard abandoned per-writer staging files in a dedicated
+   local file store. Requires {:exclusive? true :directory-id id}, where id
+   is the string of the directory's BasicFileAttributes.fileKey recorded at
+   enrollment. The host must authenticate the store, exclude all other access
+   and path changes, and join every writer before calling. Konserve cannot
+   distinguish an interrupted writer from a live one by inspecting filenames.
+
+   Returns {:deleted count :bytes size}. An I/O failure may have removed a
+   subset. Retry under the same exclusion to complete the directory sync."
+  [{:keys [backing config locks] :as store} {:keys [exclusive? directory-id]}]
+  (when-not (and (true? exclusive?) (string? directory-id) (seq directory-id))
+    (throw (ex-info "Exclusive ownership and directory identity required" {:type ::ownership-required})))
+  (when-not (and (instance? konserve.impl.defaults.DefaultStore store)
+                 (instance? BackingFilestore backing)
+                 (string? (:base backing))
+                 (nil? (:filesystem backing))
+                 (nil? (:detected-old-blobs backing))
+                 (false? (:in-place? config))
+                 (true? (:sync-blob? config))
+                 (true? (:lock-blob? config))
+                 (not (:allow-unsafe-directory-sync? config)))
+    (throw (ex-info "Require a local file store with durable staged writes" {:type ::unsupported-store})))
+  (when (seq @locks)
+    (throw (ex-info "Store still has active operations" {:type ::store-busy})))
+  (let [base (:base backing)
+        root (get-path nil base)]
+    (check-cleanup-directory! root directory-id)
+    (let [files (with-open [entries (Files/newDirectoryStream root "*.new")]
+                  (into []
+                        (keep (fn [^Path path]
+                                (when (re-matches staging-name (str (.getFileName path)))
+                                  (let [attrs (file-attributes path)]
+                                    (when-not (.isRegularFile attrs)
+                                      (throw (ex-info "Unexpected staging entry" {:type ::invalid-staging-entry})))
+                                    [path (.size attrs)]))))
+                        entries))]
+      (doseq [[path _] files]
+        (Files/delete path))
+      ;; Even an empty retry must force a previous, unacknowledged sweep.
+      (sync-base base)
+      {:deleted (count files) :bytes (reduce + 0 (map second files))})))
 
 (extend-type AsynchronousFileChannel
   PBackingBlob

@@ -245,6 +245,22 @@ The file store supports:
 - Custom =java.nio.file.FileSystem= instances via =:filesystem= parameter
 - Thoroughly tested using [[https://github.com/google/jimfs][Jimfs]] (Google's in-memory NIO filesystem)
 
+A process that exits during a staged write can leave a temporary file.
+Under exclusive ownership of a dedicated local store, the host can call
+=(konserve.filestore/cleanup-staging! store {:exclusive? true :directory-id id})=.
+Record =id= as the string of the directory's Java =BasicFileAttributes.fileKey=
+when enrolling the store. Use an absolute normalized path on the default
+filesystem, with durable staged writes and locking enabled.
+
+Before calling, verify the store identity, join every writer and exclude
+all competing access and directory changes. A filename alone cannot tell
+whether a writer is still active. Ordinary open and collection never invoke
+this helper. It only removes per-writer staging files, leaving final records,
+backups and lock files intact. It returns the number of files and bytes
+removed. After an I/O error, retry under the same exclusion. Run
+=bin/test-staging-recovery= to reproduce interrupted upload and recovery
+in two JVMs using a temporary store.
+
 *** File Store (Jolt)
 
 The local file backend uses the same disk layout as the JVM and
