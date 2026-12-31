@@ -415,7 +415,8 @@
       (and (satisfies? protocols/PConditionalWrite backing)
            (some? (protocols/-conditional-write-domain backing))
            (satisfies? protocols/PSelfConditionalWrite backing)
-           (satisfies? layout/PConditionalDeleteBackingStore backing))))
+           (satisfies? layout/PConditionalDeleteBackingStore backing)
+           (boolean (layout/-conditional-delete? backing)))))
 
 (defn delete-blob
   "Remove the key's blob from the backing store — timed as `:delete`."

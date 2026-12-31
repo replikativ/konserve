@@ -72,6 +72,7 @@
   p/PConditionalWrite
   (-conditional-write-domain [_] :global)
   sl/PConditionalDeleteBackingStore
+  (-conditional-delete? [this] (not (:ignores-condition? this)))
   (-delete-blob-if-unchanged [_ store-key env]
     (async env #(do (when-let [f (first (reset-vals! hook nil))] (f))
                     (swap! state (fn [s]
@@ -98,6 +99,9 @@
 
 (defn connect-without-conditional-delete []
   (connect-default-store (->WriteFencedBacking (atom {})) config))
+
+(defn connect-to-service-that-ignores-the-condition []
+  (connect-default-store (assoc (->FencedBacking (atom {}) (atom nil)) :ignores-condition? true) config))
 
 (defn other-handle
   "A second store over the same blobs, with locks of its own like another process."

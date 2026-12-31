@@ -198,6 +198,11 @@
   "Optional, for backings that evaluate the precondition themselves
    (`konserve.protocols/PSelfConditionalWrite`). A backing that relies on
    konserve's lock needs nothing: its `-delete-blob` runs under that lock."
+  (-conditional-delete? [this]
+    "Does the storage behind this instance check the precondition of a delete?
+     Services differ behind one protocol: some S3-compatible ones ignore
+     `If-Match` on a DELETE and delete anyway. If this is false, konserve refuses
+     conditional deletes, and sweeps delete by key.")
   (-delete-blob-if-unchanged [this store-key env]
     "Delete the blob in one step with the check that it is still the one this
      operation read. Before this call konserve reads the metadata with the `env`

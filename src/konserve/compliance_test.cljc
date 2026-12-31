@@ -36,6 +36,8 @@
                  (error-type #(k/dissoc store k* (assoc opts :expected-revision nil)))))
           (is (= {:v 2} (<!! (k/get store k* nil opts))) "a rejected delete deletes nothing")
           (let [r1 (<!! (k/revision store k* opts))]
+            (is (= r1 (some #(when (= k* (:key %)) (:revision %)) (<!! (k/keys store opts))))
+                "the listing names the revision, on which a sweep deletes")
             (is (true? (<!! (k/dissoc store k* (assoc opts :expected-revision r1)))))
             (is (false? (<!! (k/exists? store k* opts))))
             (is (rejected? #(k/dissoc store k* (assoc opts :expected-revision r1)))
@@ -621,6 +623,8 @@
           (is (refused-as? :konserve/invalid-expected-revision (<! (del :cas-async-del nil))))
           (is (= {:v 2} (<! (k/get store :cas-async-del nil))) "a rejected delete deletes nothing")
           (let [r1 (<! (k/revision store :cas-async-del))]
+            (is (= r1 (some #(when (= :cas-async-del (:key %)) (:revision %)) (<! (k/keys store))))
+                "the listing names the revision, on which a sweep deletes")
             (is (true? (<! (del :cas-async-del r1))))
             (is (false? (<! (k/exists? store :cas-async-del))))
             (is (rejected? (<! (del :cas-async-del r1))) "the entry is gone")

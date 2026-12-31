@@ -131,7 +131,8 @@
         (sfb/before-delete! store #(k/dissoc other :k opts))
         (is (= #{:k} (gc/sweep! store #{} (utils/now) 1000 opts))))))
   (testing "without one the store refuses, and a sweep deletes as before"
-    (let [store (sfb/connect-without-conditional-delete)]
+    (doseq [store [(sfb/connect-without-conditional-delete)
+                   (sfb/connect-to-service-that-ignores-the-condition)]]
       (is (k/conditional-write? store))
       (is (not (k/conditional-dissoc? store)))
       (conditional-write-compliance-test store)

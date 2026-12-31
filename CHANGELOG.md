@@ -10,6 +10,8 @@ All notable, user-visible changes to konserve are documented here.
   `:konserve/revision-mismatch`. Supported by the memory store, both file
   stores, IndexedDB and write-through, frontend-first tiers over them; other backends keep
   refusing the option until they implement `PConditionalDeleteBackingStore`.
+  Its `-conditional-delete?` answers for the instance, since some services
+  behind one protocol ignore the condition of a delete.
   `konserve.core/conditional-dissoc?` tells.
 - **`:write-once?` for sweeps.** `konserve.gc/sweep!` deletes each key on
   condition where the store can, which on a remote store is a read and a delete

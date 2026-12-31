@@ -596,6 +596,7 @@
   (-conditional-write-domain [_] :machine)
 
   storage-layout/PConditionalDeleteBackingStore
+  (-conditional-delete? [_] true)
   (-delete-blob-if-unchanged [_this store-key env]
     (conditional-delete-blob db store-key @(:fence-cell env)
                              (:expected-revision env) (first (:key-vec env))))
