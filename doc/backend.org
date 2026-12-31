@@ -412,9 +412,15 @@
    without doing anything. One that evaluates the condition itself implements
    =PConditionalDeleteBackingStore/-delete-blob-if-unchanged=, which deletes
    only if what the operation's read recorded in =:fence-cell= still stands
-   (=DELETE ... WHERE revision = ?=, or a delete with =If-Match=). Until it
-   does, =dissoc= refuses =:expected-revision=, and =konserve.gc/sweep!= deletes
-   by key.
+   (=DELETE ... WHERE revision = ?=, or a delete with =If-Match=).
+   =-conditional-delete?= says whether the storage behind this very instance
+   checks the condition: some S3-compatible services ignore =If-Match= on a
+   delete and delete anyway. Until a backing says yes, =dissoc= refuses
+   =:expected-revision=, and =konserve.gc/sweep!= deletes by key.
+
+   A sweep deletes on the =:revision= in the metadata that =k/keys= lists. A store
+   with its own listing has to include it, else the sweep deletes by key. The
+   compliance test checks this.
 
    *Verify the claim.* =konserve.compliance-test/conditional-write-compliance-test=
    is the contract, and a store without the capability passes it by refusing;

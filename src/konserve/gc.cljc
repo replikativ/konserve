@@ -75,9 +75,13 @@
                  (if-let [batch (first batches)]
                    (let [_ (cancelled! opts)
                          conditional? (k/conditional-dissoc? store)
+                         write-once? (:write-once? opts (constantly false))
                          ;; an entry written before revisions existed has none
                          {fenced true others false}
-                         (group-by #(and conditional? (defaults/valid-revision? (:revision %))) batch)
+                         (group-by #(and conditional?
+                                         (defaults/valid-revision? (:revision %))
+                                         (not (write-once? (:key %))))
+                                   batch)
                          gone (<?- (delete-individually! store fenced (:concurrency opts 32) true opts))
                          other-keys (mapv :key others)
                          _ (cond
@@ -104,9 +108,15 @@
    delete is then conditional on the listed revision and is issued on its own.
    Other stores delete by key, natively in batches where they can.
 
+   `:write-once?` (key -> boolean, default none) names the keys that are never
+   written again once they are listed, for example random ones. They need no
+   condition and are deleted in batches on every store. A key that it names
+   wrongly loses its new value if it is written during the sweep.
+
    Options: :sync?, :concurrency (default 32, bounds individual deletes),
    :page-size (default 1000), :collect-deleted? (default true, returns a set;
-   false returns {:deleted-count n :batches n}), and :cancel? (zero-arg predicate).
+   false returns {:deleted-count n :batches n}), :write-once?, and :cancel?
+   (zero-arg predicate).
    Cancellation/failure may follow partial deletion and never rolls it back.
    Paginated stores are scanned one metadata page at a time. Other stores retain
    their existing keys enumeration; statistics-only results do not bound that
