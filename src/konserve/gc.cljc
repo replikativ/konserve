@@ -41,6 +41,52 @@
                  (do (<?- (k/dissoc store key {:sync? (:sync? opts) :ignore-existence? true}))
                      [key true])))))
 
+(defn- submit-group
+  "Stop on the first rejected submission, retaining every earlier handle.
+   The collector must drain these before its caller can release the guard."
+  [submit group]
+  (loop [remaining (seq group) pending []]
+    (if remaining
+      (let [op (try (submit (first remaining))
+                    (catch #?(:clj Throwable :cljs :default) e
+                      #?(:clj e :cljs (if (instance? js/Error e) e
+                                          (ex-info "Sweep dispatch failed." {:cause e})))))]
+        (if (instance? #?(:clj Throwable :cljs js/Error) op)
+          [pending op]
+          (recur (next remaining) (conj pending op))))
+      [pending nil])))
+
+#?(:clj
+   (defn- sync-group! [delete! group]
+     (let [[pending rejected] (submit-group #(future (delete! %)) group)
+           interrupted (volatile! nil)
+           ;; InterruptedException means THIS wait stopped. The worker still
+           ;; owns a delete. Rejoin it before moving on, and restore the flag
+           ;; only once all waits are over.
+           results (mapv (fn [f]
+                           (loop []
+                             (let [r (try @f
+                                          (catch InterruptedException e
+                                            (vreset! interrupted e)
+                                            ::retry)
+                                          (catch Throwable e e))]
+                               (if (= ::retry r) (recur) r))))
+                         pending)]
+       (when @interrupted (.interrupt (Thread/currentThread)))
+       (when-let [e (or rejected @interrupted)] (throw e))
+       results)))
+
+(defn- async-group! [delete! group]
+  (go-try-
+   (let [[pending rejected] (submit-group delete! group)]
+     ;; All operations are already running. Take their answers directly:
+     ;; a failure is a value here, and must not short-circuit later waits.
+     (loop [remaining (seq pending) results []]
+       (if remaining
+         (let [r (async/<! (first remaining))]
+           (recur (next remaining) (cond-> results (some? r) (conj r))))
+         (if rejected (throw rejected) results))))))
+
 (defn- delete-individually!
   "Delete `candidates`, `concurrency` at a time. Returns the keys that are gone."
   [store candidates concurrency conditional? opts]
@@ -49,18 +95,14 @@
                (loop [groups (partition-all concurrency candidates) gone []]
                  (if-let [group (first groups)]
                    (let [_ (cancelled! opts)
-                         ;; Wait for every dispatched delete before propagating an
-                         ;; error, so no work is left running after sweep returns.
-                         results
-                         (if (:sync? opts)
-                           #?(:clj (mapv (fn [f] (try @f (catch Throwable e e)))
-                                         (mapv #(future (delete-one! store % conditional? opts)) group))
-                              :cljs (mapv #(delete-one! store % conditional? opts) group))
-                           (<?- (async/into [] (async/merge (mapv #(delete-one! store % conditional? opts) group)))))]
-                     ;; merge treats exceptions as ordinary values
+                         delete! #(delete-one! store % conditional? opts)
+                         results (if (:sync? opts)
+                                   #?(:clj (sync-group! delete! group)
+                                      :cljs (mapv delete! group))
+                                   (<?- (async-group! delete! group)))]
                      (doseq [r results]
                        (when (instance? #?(:clj Throwable :cljs js/Error) r) (throw r)))
-                     ;; and drops a channel that closed without a result
+                     ;; A closed channel without a result is also a failure.
                      (when (not= (count results) (count group))
                        (throw (ex-info "A delete of the sweep ended without a result."
                                        {:type :konserve/sweep-unanswered-delete})))
@@ -108,6 +150,8 @@
    :page-size (default 1000), :collect-deleted? (default true, returns a set;
    false returns {:deleted-count n :batches n}), and :cancel? (zero-arg predicate).
    Cancellation/failure may follow partial deletion and never rolls it back.
+   Waits for individually submitted deletes before reporting a dispatch failure
+   or an interrupted JVM wait. In the latter case it restores the interrupt flag.
    Paginated stores are scanned one metadata page at a time. Other stores retain
    their existing keys enumeration; statistics-only results do not bound that
    backend's listing memory. Native batch deletion is non-atomic."
